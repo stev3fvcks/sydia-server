@@ -253,6 +253,134 @@ async fn website_handles_many_repositories_and_empty_repos_safely() {
     assert!(!html.contains("sydia://source"));
 }
 
+#[tokio::test]
+async fn root_repo_serves_apt_content_at_host_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path(), 16 * 1024 * 1024);
+    cfg.root_repo = Some("main".into());
+    cfg.website = enabled_website();
+    let app = test_app_with(cfg, TEST_TOKEN);
+    let deb = make_deb("demo", "1.0-1", "iphoneos-arm64");
+    assert_eq!(
+        send_read(&app, upload_request("/api/v1/repos/main/packages", &deb))
+            .await
+            .status,
+        201
+    );
+
+    // Root-level APT paths mirror /main/... exactly.
+    let release_root = get_accept(&app, "/dists/stable/Release", None).await;
+    assert_eq!(release_root.status, 200);
+    assert_eq!(release_root.content_type(), "text/plain; charset=utf-8");
+    assert_hardened(&release_root);
+    let release_named = get_accept(&app, "/main/dists/stable/Release", None).await;
+    assert_eq!(
+        release_root.body, release_named.body,
+        "root and /main/ must match"
+    );
+
+    let packages = get_accept(
+        &app,
+        "/dists/stable/main/binary-iphoneos-arm64/Packages",
+        None,
+    )
+    .await;
+    assert_eq!(packages.status, 200);
+    assert!(packages.text().contains("Package: demo"));
+    assert_eq!(
+        packages.body,
+        get_accept(
+            &app,
+            "/main/dists/stable/main/binary-iphoneos-arm64/Packages",
+            None
+        )
+        .await
+        .body
+    );
+
+    let download = get_accept(
+        &app,
+        "/pool/main/d/demo/demo_1.0-1_iphoneos-arm64.deb",
+        None,
+    )
+    .await;
+    assert_eq!(download.status, 200);
+    assert_eq!(
+        download.content_type(),
+        "application/vnd.debian.binary-package"
+    );
+    assert_eq!(download.body, deb);
+
+    // Unsigned repository: no root keyring and no root InRelease.
+    for uri in ["/sydia-archive-keyring.gpg", "/dists/stable/InRelease"] {
+        let res = get_accept(&app, uri, None).await;
+        assert_eq!(res.status, 404, "{uri}");
+        assert_eq!(res.content_type(), "application/json", "{uri}");
+        assert_hardened(&res);
+    }
+
+    // Root-level traversal and directory probes stay rejected.
+    for uri in [
+        "/pool/",
+        "/dists/stable/",
+        "/pool/../.sydia/metadata/x.json",
+        "/dists/../sydia-archive-keyring.gpg",
+        "/dists/%2e%2e/%2e%2e/etc/passwd",
+        "/pool/main/d/demo/..%2f..%2f..%2fetc/passwd",
+    ] {
+        let res = get_accept(&app, uri, None).await;
+        assert!(
+            matches!(res.status.as_u16(), 400 | 404),
+            "{uri} returned {}",
+            res.status
+        );
+        assert_eq!(res.content_type(), "application/json", "{uri}");
+        assert_hardened(&res);
+    }
+
+    // Website now advertises the host root: no /main/ in source lines, deep
+    // links, download links or (unsigned) APT instructions.
+    let page = get_accept(&app, "/", Some(BROWSER_ACCEPT)).await;
+    assert_eq!(page.status, 200);
+    let html = page.text();
+    assert!(html.contains("deb [trusted=yes] https://repo.example.test/ stable main"));
+    assert!(!html.contains("https://repo.example.test/main"));
+    assert!(html.contains(
+        r#"href="sydia://source?url=https%3A%2F%2Frepo.example.test&amp;suite=stable&amp;components=main&amp;label=Sydia""#
+    ));
+    assert!(html.contains(r#"href="/pool/main/d/demo/demo_1.0-1_iphoneos-arm64.deb""#));
+    assert!(html.contains(r#"href="/dists/stable/Release""#));
+    assert!(!html.contains(r#"href="/main/"#));
+}
+
+#[tokio::test]
+async fn root_level_paths_are_404_without_root_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_app(dir.path());
+    let deb = make_deb("demo", "1.0-1", "iphoneos-arm64");
+    assert_eq!(
+        send_read(&app, upload_request("/api/v1/repos/main/packages", &deb))
+            .await
+            .status,
+        201
+    );
+    for uri in [
+        "/dists/stable/Release",
+        "/dists/stable/main/binary-iphoneos-arm64/Packages",
+        "/pool/main/d/demo/demo_1.0-1_iphoneos-arm64.deb",
+        "/sydia-archive-keyring.gpg",
+    ] {
+        let res = get_accept(&app, uri, None).await;
+        assert_eq!(res.status, 404, "{uri} must be 404 without root_repo");
+        assert_eq!(res.content_type(), "application/json", "{uri}");
+        assert_eq!(res.error_code(), "not_found", "{uri}");
+        assert_hardened(&res);
+    }
+    // Named paths keep working.
+    let named = get_accept(&app, "/main/dists/stable/Release", None).await;
+    assert_eq!(named.status, 200);
+}
+
 #[test]
 fn html_escape_is_stable_for_edge_cases() {
     use sydia_server::website::html_escape;

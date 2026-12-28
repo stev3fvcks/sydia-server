@@ -97,21 +97,12 @@ fn resolve_apt_path(cfg: &RepoConfig, segments: &[&str]) -> Option<(String, &'st
     }
 }
 
-/// `GET`/`HEAD /{repo}/{*path}` — serve a generated index file or a `.deb`
-/// from the pool. Directory listings are never produced.
-pub async fn serve_apt(
-    State(state): State<AppState>,
-    path: Result<Path<(String, String)>, PathRejection>,
+/// Serve one APT file from `repo_name` for the already-split `wildcard` path.
+async fn serve_apt_file(
+    state: &AppState,
+    repo_name: &str,
+    wildcard: &str,
 ) -> Result<Response, ApiError> {
-    let Path((repo_name, wildcard)) = path.map_err(|_| ApiError::invalid_path())?;
-
-    // `/api/v1/...` requests that did not match a management route fall
-    // through to this wildcard route (e.g. `/api/v1/`). They are unknown API
-    // routes, so answer 404 rather than treating them as an APT path.
-    if repo_name == "api" && (wildcard == "v1" || wildcard.starts_with("v1/")) {
-        return Err(ApiError::not_found());
-    }
-
     // Validate every segment before touching the filesystem. This rejects
     // empty segments, `.`/`..`, hidden names (`.sydia`), slashes, backslashes,
     // NUL, percent leftovers and any non-ASCII or control characters.
@@ -122,7 +113,7 @@ pub async fn serve_apt(
 
     // The repo segment is only ever compared against configured names.
     let store = state.store();
-    let repo = store.repo(&repo_name).ok_or_else(ApiError::not_found)?;
+    let repo = store.repo(repo_name).ok_or_else(ApiError::not_found)?;
     let (rel, content_type) =
         resolve_apt_path(repo.config(), &segments).ok_or_else(ApiError::not_found)?;
     let root = repo.root().to_path_buf();
@@ -155,6 +146,59 @@ pub async fn serve_apt(
     // Index and pool files may be cached briefly but must be revalidated.
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     Ok(response)
+}
+
+/// Name of the repository configured to be served at the URL root, if any.
+fn root_repo_name(state: &AppState) -> Result<String, ApiError> {
+    state
+        .config()
+        .root_repo
+        .clone()
+        .ok_or_else(ApiError::not_found)
+}
+
+/// `GET`/`HEAD /{repo}/{*path}` — serve a generated index file or a `.deb`
+/// from the pool. Directory listings are never produced.
+pub async fn serve_apt(
+    State(state): State<AppState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path((repo_name, wildcard)) = path.map_err(|_| ApiError::invalid_path())?;
+
+    // `/api/v1/...` requests that did not match a management route fall
+    // through to this wildcard route (e.g. `/api/v1/`). They are unknown API
+    // routes, so answer 404 rather than treating them as an APT path.
+    if repo_name == "api" && (wildcard == "v1" || wildcard.starts_with("v1/")) {
+        return Err(ApiError::not_found());
+    }
+
+    serve_apt_file(&state, &repo_name, &wildcard).await
+}
+
+/// `GET`/`HEAD /dists/{*path}` — root-level APT paths for `root_repo`.
+pub async fn serve_root_dists(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path(tail) = path.map_err(|_| ApiError::invalid_path())?;
+    let repo = root_repo_name(&state)?;
+    serve_apt_file(&state, &repo, &format!("dists/{tail}")).await
+}
+
+/// `GET`/`HEAD /pool/{*path}` — root-level pool downloads for `root_repo`.
+pub async fn serve_root_pool(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path(tail) = path.map_err(|_| ApiError::invalid_path())?;
+    let repo = root_repo_name(&state)?;
+    serve_apt_file(&state, &repo, &format!("pool/{tail}")).await
+}
+
+/// `GET`/`HEAD /sydia-archive-keyring.gpg` — root-level keyring for `root_repo`.
+pub async fn serve_root_keyring(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let repo = root_repo_name(&state)?;
+    serve_apt_file(&state, &repo, crate::index::KEYRING_FILE_NAME).await
 }
 
 /// JSON 404 for unknown top-level paths.

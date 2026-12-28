@@ -121,6 +121,8 @@ async fn signed_repository_end_to_end_with_real_gpg() {
     cfg.signing = Some(SigningConfig {
         key_id: fingerprint.clone(),
     });
+    // The official layout: the repository is served at the host root.
+    cfg.root_repo = Some("main".into());
     cfg.website = WebsiteConfig {
         enabled: true,
         title: "Sydia Repository".into(),
@@ -158,10 +160,21 @@ async fn signed_repository_end_to_end_with_real_gpg() {
         .text()
         .starts_with("-----BEGIN PGP SIGNATURE-----"));
 
-    // 2. The archive keyring is generated and served.
-    let keyring = get(&app, "/main/sydia-archive-keyring.gpg").await;
+    // 1b. The same signed files are served at the host root (no /main/).
+    let root_inrelease = get(&app, "/dists/stable/InRelease").await;
+    assert_eq!(root_inrelease.status, 200);
+    assert_eq!(root_inrelease.body, inrelease.body);
+    let root_gpg = get(&app, "/dists/stable/Release.gpg").await;
+    assert_eq!(root_gpg.status, 200);
+    assert_eq!(root_gpg.body, release_gpg.body);
+
+    // 2. The archive keyring is generated and served (root and named path).
+    let keyring = get(&app, "/sydia-archive-keyring.gpg").await;
     assert_eq!(keyring.status, 200);
     assert_eq!(keyring.content_type(), "application/pgp-keys");
+    let named_keyring = get(&app, "/main/sydia-archive-keyring.gpg").await;
+    assert_eq!(named_keyring.status, 200);
+    assert_eq!(named_keyring.body, keyring.body);
     assert!(!keyring.body.is_empty());
     assert!(
         keyring.headers.get("x-content-type-options").unwrap() == "nosniff",
@@ -237,13 +250,14 @@ async fn signed_repository_end_to_end_with_real_gpg() {
     assert!(html.contains("signed repository"));
     assert!(html.contains("GPG-signed"));
     assert!(html.contains(
-        "curl -fsSL https://repo.example.test/main/sydia-archive-keyring.gpg -o /etc/apt/keyrings/sydia.gpg"
+        "curl -fsSL https://repo.example.test/sydia-archive-keyring.gpg -o /etc/apt/keyrings/sydia.gpg"
     ));
     assert!(html.contains(
-        "deb [signed-by=/etc/apt/keyrings/sydia.gpg] https://repo.example.test/main/ stable main"
+        "deb [signed-by=/etc/apt/keyrings/sydia.gpg] https://repo.example.test/ stable main"
     ));
     assert!(!html.contains("[trusted=yes]"));
-    assert!(html.contains(r#"href="/main/sydia-archive-keyring.gpg""#));
+    assert!(html.contains(r#"href="/sydia-archive-keyring.gpg""#));
+    assert!(!html.contains("https://repo.example.test/main"));
 
     // 6. Deleting the last package keeps the repository signed (empty index
     //    is regenerated and signed, keyring stays available).
@@ -258,12 +272,12 @@ async fn signed_repository_end_to_end_with_real_gpg() {
     )
     .await;
     assert_eq!(deleted.status, 200);
-    let inrelease_after = get(&app, "/main/dists/stable/InRelease").await;
+    let inrelease_after = get(&app, "/dists/stable/InRelease").await;
     assert_eq!(inrelease_after.status, 200);
     assert!(inrelease_after
         .text()
         .starts_with("-----BEGIN PGP SIGNED MESSAGE-----"));
-    let keyring_after = get(&app, "/main/sydia-archive-keyring.gpg").await;
+    let keyring_after = get(&app, "/sydia-archive-keyring.gpg").await;
     assert_eq!(keyring_after.status, 200);
 
     // 7. Rebuilding through the API keeps everything signed too.

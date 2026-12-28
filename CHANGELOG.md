@@ -8,6 +8,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `root_repo`: name one configured repository to additionally serve it at the
+  URL root (`/dists/…`, `/pool/…`, `/sydia-archive-keyring.gpg`), so clients
+  use `https://host/` with no `/{repo}/` segment. The named `/{repo}/…` paths
+  keep working, `root_repo` must match a configured repo, and root routes
+  return JSON 404 when unset (with the same path validation and
+  canonicalization as named routes).
+- Website copyable source lines, keyring links and `sydia://source` deep links
+  omit the `/{repo}` segment for the `root_repo`, and the example config ships
+  with `root_repo = "main"`.
+
+### Added
+
 - Repository website links into Sydia with `sydia://` deep links: an
   **Add to Sydia** button per repository (`sydia://source?url=…&suite=…&components=…&label=…`),
   plus **Install with Sydia** (`sydia://queue?install=<name>`) and **View in

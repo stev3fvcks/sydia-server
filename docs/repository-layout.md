@@ -67,6 +67,28 @@ When `[website] enabled = true` (off by default), `GET /` returns the
 repository website to clients sending `Accept: text/html` and a JSON index to
 everyone else; `/assets/website.css` is the only stylesheet it loads.
 
+### `root_repo`: serving a repository at the host root
+
+By default a repository is addressed as `https://host/<repo>/…`. Setting
+`root_repo = "main"` additionally serves that repository with no `/<repo>/`
+segment:
+
+| On disk (`<data_dir>/main/`) | Root URL (`root_repo = "main"`) | Named URL |
+| --- | --- | --- |
+| `dists/stable/InRelease` | `GET /dists/stable/InRelease` | `GET /main/dists/stable/InRelease` |
+| `dists/stable/main/binary-iphoneos-arm64/Packages` | `GET /dists/stable/main/binary-iphoneos-arm64/Packages` | `GET /main/dists/…` |
+| `pool/main/d/demo/demo_1.0-1_iphoneos-arm64.deb` | `GET /pool/main/d/demo/demo_1.0-1_iphoneos-arm64.deb` | `GET /main/pool/…` |
+| `sydia-archive-keyring.gpg` | `GET /sydia-archive-keyring.gpg` | `GET /main/sydia-archive-keyring.gpg` |
+
+Client source line for a signed root repository:
+
+```text
+deb [signed-by=/etc/apt/keyrings/sydia.gpg] https://host/ stable main
+```
+
+The management API is unchanged (`/api/v1/repos/main/…`). Root-level routes
+return JSON 404 when `root_repo` is not configured.
+
 Only those file shapes are served. There are no directory listings, and paths
 such as `/main/dists/stable/` or `/main/pool/` are rejected with JSON errors.
 

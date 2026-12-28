@@ -47,6 +47,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(website::root))
         .route("/assets/website.css", get(website::stylesheet))
         .route("/healthz", get(apt::healthz))
+        // Root-level APT paths for the repository configured as `root_repo`
+        // (404 unless it is set): e.g. https://repo.example/ with no /repo/.
+        .route("/dists/{*path}", get(apt::serve_root_dists))
+        .route("/pool/{*path}", get(apt::serve_root_pool))
+        .route("/sydia-archive-keyring.gpg", get(apt::serve_root_keyring))
         .route("/{repo}/{*path}", get(apt::serve_apt))
         .nest("/api/v1", api_router)
         .fallback(apt::root_not_found)

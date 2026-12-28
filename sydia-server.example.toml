@@ -8,6 +8,11 @@ max_upload_bytes = 134217728
 # Token resolution order: env SYDIA_ADMIN_TOKEN, then admin_token_file.
 admin_token_file = "/etc/sydia/token"
 
+# Serve one configured repository at the URL root as well, so clients use
+# https://host/ instead of https://host/main/ (the /main/... paths keep
+# working). Must name one of the [[repos]] entries.
+root_repo = "main"
+
 [[repos]]
 name = "main"
 origin = "Sydia"

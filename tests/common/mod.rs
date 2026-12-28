@@ -216,6 +216,7 @@ pub fn test_config(dir: &Path, max_upload_bytes: u64) -> Config {
         }],
         signing: None,
         website: WebsiteConfig::default(),
+        root_repo: None,
     }
 }
 

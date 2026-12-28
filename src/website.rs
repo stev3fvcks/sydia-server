@@ -180,7 +180,12 @@ pub async fn root(State(state): State<AppState>, headers: HeaderMap) -> Response
             .iter()
             .map(|repo| (repo.config(), repo.list_packages()))
             .collect();
-        return html_response(render_page(&config.website, signed, &repos));
+        return html_response(render_page(
+            &config.website,
+            signed,
+            config.root_repo.as_deref(),
+            &repos,
+        ));
     }
 
     let repos: Vec<Value> = store
@@ -229,10 +234,37 @@ pub async fn stylesheet(State(state): State<AppState>) -> Response {
     response
 }
 
-fn repo_base(website: &WebsiteConfig, repo: &str) -> String {
+/// URL path prefix of a repository: empty for the `root_repo` (served at the
+/// host root), `/<repo>` for every other repository.
+fn repo_path_prefix(root_repo: Option<&str>, repo: &str) -> String {
+    if root_repo == Some(repo) {
+        String::new()
+    } else {
+        format!("/{repo}")
+    }
+}
+
+/// Public base URL of a repository, without a trailing slash.
+fn repo_base(website: &WebsiteConfig, root_repo: Option<&str>, repo: &str) -> String {
+    let prefix = repo_path_prefix(root_repo, repo);
     match &website.base_url {
-        Some(base) => format!("{base}/{repo}"),
-        None => format!("/{repo}"),
+        Some(base) => format!("{base}{prefix}"),
+        None => {
+            if prefix.is_empty() {
+                "/".to_string()
+            } else {
+                prefix
+            }
+        }
+    }
+}
+
+/// Base URL with exactly one trailing slash, ready for `deb ... <base> <suite>`.
+fn base_with_slash(base: &str) -> String {
+    if base.ends_with('/') {
+        base.to_string()
+    } else {
+        format!("{base}/")
     }
 }
 
@@ -279,10 +311,10 @@ fn render_chips(out: &mut String, chips: &[(&str, String)]) {
     }
 }
 
-fn render_package(out: &mut String, repo: &str, meta: &PackageMeta) {
+fn render_package(out: &mut String, repo_prefix: &str, meta: &PackageMeta) {
     let summary = meta.summary();
     let title = package_title(meta);
-    let download_href = html_escape(&format!("/{}/{}", repo, meta.filename));
+    let download_href = html_escape(&format!("{repo_prefix}/{}", meta.filename));
     let open_href = html_escape(&format!(
         "sydia://package?name={}",
         query_encode(&meta.name)
@@ -350,13 +382,15 @@ fn render_package(out: &mut String, repo: &str, meta: &PackageMeta) {
 fn render_repo(
     out: &mut String,
     website: &WebsiteConfig,
+    root_repo: Option<&str>,
     signed: bool,
     repo: &RepoConfig,
     packages: &[PackageMeta],
 ) {
     let name = html_escape(&repo.name);
-    let base = repo_base(website, &repo.name);
-    let base_escaped = html_escape(&base);
+    let prefix = repo_path_prefix(root_repo, &repo.name);
+    let base = repo_base(website, root_repo, &repo.name);
+    let base_escaped = html_escape(&base_with_slash(&base));
     let components = repo.components.join(" ");
     let package_count = packages.len();
 
@@ -370,7 +404,7 @@ fn render_repo(
         html_escape(&repo.description),
     );
     if let Some(base_url) = &website.base_url {
-        let href = sydia_source_href(&format!("{base_url}/{}", repo.name), repo);
+        let href = sydia_source_href(&format!("{base_url}{prefix}"), repo);
         let _ = write!(
             out,
             r#"<a class="button button-accent button-large" href="{}">Add to Sydia</a>"#,
@@ -407,7 +441,7 @@ fn render_repo(
     } else {
         out.push_str("<ul class=\"package-grid\">");
         for meta in packages {
-            render_package(out, &repo.name, meta);
+            render_package(out, &prefix, meta);
         }
         out.push_str("</ul>");
     }
@@ -418,22 +452,18 @@ fn render_repo(
         r#"<details class="tech-panel"><summary>Use this repository with APT or other package managers</summary><div class="tech-body">"#,
     );
     if signed {
-        let keyring_href = html_escape(&format!(
-            "/{}/{}",
-            repo.name,
-            crate::index::KEYRING_FILE_NAME
-        ));
+        let keyring_href = html_escape(&format!("{}/{}", prefix, crate::index::KEYRING_FILE_NAME));
         out.push_str(r#"<p class="note">This is a signed repository: the indexes are GPG-signed and the archive keyring is published alongside them. Install the keyring, then add the source:</p><pre><code>"#);
         let _ = write!(
             out,
-            "curl -fsSL {}/{} -o /etc/apt/keyrings/sydia.gpg",
+            "curl -fsSL {}{} -o /etc/apt/keyrings/sydia.gpg",
             base_escaped,
             html_escape(crate::index::KEYRING_FILE_NAME)
         );
         for suite in &repo.suites {
             let _ = write!(
                 out,
-                "\ndeb [signed-by=/etc/apt/keyrings/sydia.gpg] {}/ {} {}",
+                "\ndeb [signed-by=/etc/apt/keyrings/sydia.gpg] {} {} {}",
                 base_escaped,
                 html_escape(suite),
                 html_escape(&components)
@@ -457,7 +487,7 @@ fn render_repo(
             }
             let _ = write!(
                 out,
-                "deb [trusted=yes] {}/ {} {}",
+                "deb [trusted=yes] {} {} {}",
                 base_escaped,
                 html_escape(suite),
                 html_escape(&components)
@@ -473,13 +503,11 @@ fn render_repo(
     }
     let _ = write!(
         out,
-        r#"<p class="meta-links"><a href="/{}/dists/{}/Release">Release file</a> · <a href="/{}/dists/{}/{}/binary-{}/Packages">Packages index</a> · <a href="/healthz">healthz</a></p>"#,
-        name,
-        html_escape(&repo.suites[0]),
-        name,
-        html_escape(&repo.suites[0]),
-        html_escape(&repo.components[0]),
-        html_escape(&repo.architectures[0])
+        r#"<p class="meta-links"><a href="{prefix}/dists/{suite}/Release">Release file</a> · <a href="{prefix}/dists/{suite}/{comp}/binary-{arch}/Packages">Packages index</a> · <a href="/healthz">healthz</a></p>"#,
+        prefix = html_escape(&prefix),
+        suite = html_escape(&repo.suites[0]),
+        comp = html_escape(&repo.components[0]),
+        arch = html_escape(&repo.architectures[0]),
     );
     out.push_str("</div></details>\n</article>\n");
 }
@@ -489,6 +517,7 @@ fn render_repo(
 pub fn render_page(
     website: &WebsiteConfig,
     signed: bool,
+    root_repo: Option<&str>,
     repos: &[(&RepoConfig, Vec<PackageMeta>)],
 ) -> String {
     let total_packages: usize = repos.iter().map(|(_, packages)| packages.len()).sum();
@@ -535,7 +564,7 @@ pub fn render_page(
         );
     }
     for (repo, packages) in repos {
-        render_repo(&mut out, website, signed, repo, packages);
+        render_repo(&mut out, website, root_repo, signed, repo, packages);
     }
     let _ = write!(
         out,

@@ -670,6 +670,7 @@ mod tests {
             }],
             signing,
             website: WebsiteConfig::default(),
+            root_repo: None,
         }
     }
 

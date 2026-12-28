@@ -131,6 +131,11 @@ pub struct Config {
     pub repos: Vec<RepoConfig>,
     pub signing: Option<SigningConfig>,
     pub website: WebsiteConfig,
+    /// Optional name of one configured repository that is additionally served
+    /// at the URL root: `/dists/...`, `/pool/...`, `/InRelease`, `/sydia-archive-keyring.gpg`.
+    /// The official repository uses `root_repo = "main"` so clients can use
+    /// `https://repo.sydia.dev/` directly, without a `/main/` path segment.
+    pub root_repo: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,6 +154,8 @@ struct ConfigFile {
     signing: Option<SigningConfigFile>,
     #[serde(default)]
     website: Option<WebsiteConfigFile>,
+    #[serde(default)]
+    root_repo: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -269,6 +276,7 @@ impl Config {
             repos,
             signing,
             website,
+            root_repo: file.root_repo,
         };
         config.validate()?;
         Ok(config)
@@ -343,6 +351,19 @@ impl Config {
         }
 
         validate_website(&self.website)?;
+
+        if let Some(root) = &self.root_repo {
+            if !is_valid_repo_name(root) {
+                return Err(err(
+                    "root_repo must be a valid repository name (^[a-z0-9][a-z0-9-]{0,31}$)",
+                ));
+            }
+            if !names.contains(root.as_str()) {
+                return Err(err(
+                    "root_repo must name one of the repositories in [[repos]]",
+                ));
+            }
+        }
 
         Ok(())
     }
@@ -741,5 +762,24 @@ data_dir = "/tmp/data"
         assert!(with(&bad).is_err());
         // Even when disabled, invalid fields are rejected.
         assert!(with("enabled = false\nbase_url = \"http://example.test\"").is_err());
+    }
+
+    #[test]
+    fn root_repo_validation() {
+        let cfg = Config::from_toml_str(&base_toml()).unwrap();
+        assert!(cfg.root_repo.is_none());
+
+        let toml = format!("root_repo = \"main\"\n{}", base_toml());
+        let cfg = Config::from_toml_str(&toml).unwrap();
+        assert_eq!(cfg.root_repo.as_deref(), Some("main"));
+
+        // Must name a configured repository.
+        let toml = format!("root_repo = \"other\"\n{}", base_toml());
+        assert!(Config::from_toml_str(&toml).is_err());
+        // Must be a valid repository name.
+        let toml = format!("root_repo = \"Main!\"\n{}", base_toml());
+        assert!(Config::from_toml_str(&toml).is_err());
+        let toml = format!("root_repo = \"\"\n{}", base_toml());
+        assert!(Config::from_toml_str(&toml).is_err());
     }
 }

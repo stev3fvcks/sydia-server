@@ -13,11 +13,13 @@ security-minded tooling for the jailbreak community. This repository is the
 server component.
 
 > **Official instance:** Sydia's own repository runs this server at
-> <https://repo.sydia.dev/main/> (landing page: <https://sydia.dev>). Its
-> management API is at `https://repo.sydia.dev/api/v1/…`, behind the admin
-> bearer token and fronted by Cloudflare with an encrypted tunnel to the
-> origin — no inbound port is exposed for the service. Everything below still
-> applies to a self-hosted deployment.
+> <https://repo.sydia.dev/> (served at the host root with `root_repo = "main"`;
+> the built-in repository website is at the same URL and the landing page is
+> <https://sydia.dev>). Its management API is at
+> `https://repo.sydia.dev/api/v1/…`, behind the admin bearer token and fronted
+> by Cloudflare with an encrypted tunnel to the origin — no inbound port is
+> exposed for the service. Everything below still applies to a self-hosted
+> deployment.
 
 
 ## Highlights
@@ -143,7 +145,7 @@ deb [arch=iphoneos-arm64 trusted=yes] https://repo.example.com/main stable main
 This server uses the **dists** layout (`dists/<suite>/Release`), not a flat
 repository, so `deb [trusted=yes] http(s)://host/main/ ./` is not supported.
 See [`docs/repository-layout.md`](docs/repository-layout.md) for client setup,
-`Architecture: all` behaviour, signing and a manual walkthrough.
+`Architecture: all` behaviour, `root_repo`, signing and a manual walkthrough.
 
 ## Configuration reference
 
@@ -157,6 +159,7 @@ The config file is TOML. Unknown keys are rejected so typos fail at startup.
 | `max_upload_bytes` | `134217728` (128 MiB) | Maximum accepted `.deb` upload size; must be `1..=17179869184`. |
 | `admin_token_file` | unset | File containing the admin token (used when `SYDIA_ADMIN_TOKEN` is unset or empty). |
 | `[[repos]]` | *(at least one)* | One or more repository definitions (below). |
+| `root_repo` | unset | Name of one configured repository that is **also** served at the URL root (`/dists/…`, `/pool/…`, `/sydia-archive-keyring.gpg`), so clients use `https://host/` with no `/{repo}/` segment. The `/{repo}/…` paths keep working. Must name a repository in `[[repos]]`. |
 | `[signing]` | unset | Optional index signing via `gpg` (below). |
 | `[website]` | disabled | Optional repository website at `/` for web clients (below). |
 
@@ -222,6 +225,7 @@ returns `400 invalid_path` — all as JSON.
 | `GET`, `HEAD` | `/{repo}/dists/{suite}/Release` | `text/plain; charset=utf-8` |
 | `GET`, `HEAD` | `/{repo}/dists/{suite}/Release.gpg` | `application/pgp-signature` (only when signed) |
 | `GET`, `HEAD` | `/{repo}/sydia-archive-keyring.gpg` | `application/pgp-keys` (binary public keyring, only when signed) |
+| `GET`, `HEAD` | `/dists/{suite}/…`, `/pool/{component}/…`, `/sydia-archive-keyring.gpg` | Same files as `/{root_repo}/…` when `root_repo` is configured; JSON 404 otherwise |
 | `GET`, `HEAD` | `/{repo}/dists/{suite}/{component}/binary-{arch}/Packages` | `text/plain; charset=utf-8` |
 | `GET`, `HEAD` | `/{repo}/dists/{suite}/{component}/binary-{arch}/Packages.gz` | `application/gzip` |
 | `GET`, `HEAD` | `/{repo}/dists/{suite}/{component}/binary-{arch}/Packages.xz` | `application/x-xz` |
@@ -417,6 +421,10 @@ base_url = "https://repo.sydia.dev"
   card links `sydia://queue?install=<name>` (Install with Sydia) and
   `sydia://package?name=<name>` (View in Sydia). Query values are RFC 3986
   percent-encoded.
+- **Root repositories.** When `root_repo` names the displayed repository, the
+  copyable source line is `deb [signed-by=…] https://your.host/ stable main`
+  (no `/{repo}/` segment), the keyring link is `/sydia-archive-keyring.gpg`,
+  and the `sydia://source` link carries the bare `https://your.host` URL.
 - **No e-mail addresses on the page.** Maintainers are shown by display name
   only (`Name <user@example.com>` → `Name`), so edge e-mail obfuscation
   features have nothing to rewrite and the page stays clean under the
@@ -502,7 +510,8 @@ With signing configured, every publish, delete and rebuild produces:
 - `dists/<suite>/InRelease` — clearsigned `Release` (SHA-256 digest);
 - `dists/<suite>/Release.gpg` — ASCII-armored detached signature of `Release`;
 - `<repo>/sydia-archive-keyring.gpg` — the binary public keyring of `key_id`,
-  served at `/{repo}/sydia-archive-keyring.gpg` (and linked from the website).
+  served at `/{repo}/sydia-archive-keyring.gpg` (or `/sydia-archive-keyring.gpg`
+  when the repo is the `root_repo`) and linked from the website.
 
 ### Creating a signing key
 
@@ -537,13 +546,17 @@ accordingly, and back the key up.
 
 ```sh
 sudo install -d -m 755 /etc/apt/keyrings
-curl -fsSL https://repo.example.com/main/sydia-archive-keyring.gpg \
+curl -fsSL https://repo.example.com/sydia-archive-keyring.gpg \
   | sudo tee /etc/apt/keyrings/sydia.gpg >/dev/null
 sudo chmod 644 /etc/apt/keyrings/sydia.gpg
-echo "deb [signed-by=/etc/apt/keyrings/sydia.gpg] https://repo.example.com/main/ stable main" \
+echo "deb [signed-by=/etc/apt/keyrings/sydia.gpg] https://repo.example.com/ stable main" \
   | sudo tee /etc/apt/sources.list.d/sydia.list
 sudo apt update
 ```
+
+(With `root_repo = "main"` there is no `/main/` segment; on a multi-repo
+server without `root_repo`, the URLs are `/main/sydia-archive-keyring.gpg` and
+`https://repo.example.com/main/`.)
 
 Verify manually with `gpg --show-keys /etc/apt/keyrings/sydia.gpg` and
 `gpg --verify InRelease` after importing the keyring into a clean

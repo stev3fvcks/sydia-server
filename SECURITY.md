@@ -105,6 +105,12 @@ uploaded `.deb` itself is treated as hostile.
 
 ### Path safety
 
+
+Root-level APT routes (`/dists/…`, `/pool/…`, `/sydia-archive-keyring.gpg`)
+exist only when `root_repo` names a configured repository and reuse the exact
+same segment validation and canonicalization checks as the `/{repo}/…` routes
+before any filesystem access.
+
 - Public APT files are served only through fixed URL shapes for files the
   server itself generates: `dists/<suite>/Release[.gpg]`, `InRelease`,
   `dists/<suite>/<component>/binary-<arch>/Packages[.gz|.xz]`, `by-hash/SHA256/<64
