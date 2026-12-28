@@ -65,7 +65,12 @@ For a repository named `main`:
 
 When `[website] enabled = true` (off by default), `GET /` returns the
 repository website to clients sending `Accept: text/html` and a JSON index to
-everyone else; `/assets/website.css` is the only stylesheet it loads.
+everyone else; `/assets/website.css?v=<version>` is the only stylesheet it
+loads. The home page shows one card per package name (latest version);
+`GET /packages/{name}` renders the package page with the full version history
+(newest first, one row per version and architecture) as HTML for browsers or a
+JSON summary for other clients. Unknown packages and disabled websites answer
+JSON 404.
 
 ### `root_repo`: serving a repository at the host root
 

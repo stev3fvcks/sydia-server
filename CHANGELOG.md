@@ -6,6 +6,31 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-29
+
+### Added
+
+- **One page per package with version history.** The website home page now
+  shows a single card per package name (latest version, with an "N versions"
+  note) instead of one card per published version. Each card links to
+  `GET /packages/{name}`, a dedicated package page with the latest release,
+  install/download actions and the full version history (newest first, one
+  row per version and architecture, only the latest marked "Latest").
+- Non-HTML clients get a JSON summary from `/packages/{name}`
+  (`name`, `repository`, `latest`, `versions[]` with version, architecture,
+  filename, size, section, description, depends, sha256).
+- `/packages/{name}` validates package names (`is_valid_package_name`), returns
+  JSON 404 when the website is disabled or the package is unknown, and is
+  covered by integration tests (grouping, ordering, escaping, root_repo).
+
+### Changed
+
+- Website stylesheet URL is versioned (`/assets/website.css?v=0.2.1`) so HTTP
+  caches pick up the new package-page styles.
+- Technical metadata (`Depends`, maintainer, file path, full description) lives
+  on the package page behind collapsible "Technical details"; home cards stay
+  to title, synopsis, section, size, version count and actions.
+
 ### Added
 
 - `root_repo`: name one configured repository to additionally serve it at the

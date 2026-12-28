@@ -46,6 +46,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(website::root))
         .route("/assets/website.css", get(website::stylesheet))
+        .route("/packages/{name}", get(website::package_page))
         .route("/healthz", get(apt::healthz))
         // Root-level APT paths for the repository configured as `root_repo`
         // (404 unless it is set): e.g. https://repo.example/ with no /repo/.

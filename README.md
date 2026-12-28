@@ -218,9 +218,10 @@ returns `400 invalid_path` — all as JSON.
 
 | Method | Path | Response |
 | --- | --- | --- |
-| `GET`, `HEAD` | `/healthz` | `200 {"status":"ok","name":"sydia-server","version":"0.2.0"}` |
+| `GET`, `HEAD` | `/healthz` | `200 {"status":"ok","name":"sydia-server","version":"0.2.1"}` |
 | `GET`, `HEAD` | `/` | Repository website (`text/html`) for `Accept: text/html` when `[website] enabled = true`; otherwise a small JSON index (or JSON 404 when disabled) |
 | `GET`, `HEAD` | `/assets/website.css` | `text/css; charset=utf-8` — the only website stylesheet (404 when website disabled) |
+| `GET`, `HEAD` | `/packages/{name}` | Package page with full version history (`text/html` for `Accept: text/html`), JSON summary for other clients; JSON 404 when the website is disabled or the package is unknown |
 | `GET`, `HEAD` | `/{repo}/dists/{suite}/InRelease` | `text/plain; charset=utf-8` (only when signed) |
 | `GET`, `HEAD` | `/{repo}/dists/{suite}/Release` | `text/plain; charset=utf-8` |
 | `GET`, `HEAD` | `/{repo}/dists/{suite}/Release.gpg` | `application/pgp-signature` (only when signed) |
@@ -429,6 +430,12 @@ base_url = "https://repo.sydia.dev"
   only (`Name <user@example.com>` → `Name`), so edge e-mail obfuscation
   features have nothing to rewrite and the page stays clean under the
   script-free CSP.
+- **One page per package with version history.** The home page lists each
+  package name once (latest version, with an "N versions" note); every card
+  links to `/packages/<name>`, which shows the latest release, its actions and
+  the complete version history (newest first, one row per version and
+  architecture, only the newest marked "Latest"). Non-HTML clients get a JSON
+  summary from `/packages/<name>`.
 - **Read-only.** The website never accepts input, never exposes the management
   API, never lists directories and never reveals `.sydia/` metadata. Raw
   metadata (dependencies, file paths, sizes, `Release`/`Packages` links) sits

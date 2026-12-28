@@ -26,7 +26,8 @@ use crate::error::ApiError;
 use crate::model::PackageMeta;
 use crate::state::AppState;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -236,6 +237,66 @@ pub async fn stylesheet(State(state): State<AppState>) -> Response {
 
 /// URL path prefix of a repository: empty for the `root_repo` (served at the
 /// host root), `/<repo>` for every other repository.
+/// `GET /packages/{name}` — one page per package with its version history,
+/// or a JSON summary for non-HTML clients. Returns a JSON 404 when the website
+/// is disabled or the package does not exist.
+pub async fn package_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+) -> Response {
+    let config = state.config();
+    if !config.website.enabled {
+        return ApiError::not_found().into_response();
+    }
+    let Path(name) = match path {
+        Ok(path) => path,
+        Err(_) => return ApiError::invalid_path().into_response(),
+    };
+    if !crate::deb::is_valid_package_name(&name) {
+        return ApiError::not_found().into_response();
+    }
+
+    let store = state.store();
+    let repos: Vec<(&RepoConfig, Vec<PackageMeta>)> = store
+        .repos()
+        .iter()
+        .map(|repo| (repo.config(), repo.list_packages()))
+        .collect();
+    let root_repo = config.root_repo.as_deref();
+
+    // Prefer the root_repo when it publishes the package, then configured order.
+    let mut chosen: Option<(&RepoConfig, Vec<&PackageMeta>)> = None;
+    for (repo, packages) in &repos {
+        let versions = versions_of(packages, &name);
+        if versions.is_empty() {
+            continue;
+        }
+        let is_root = root_repo == Some(repo.name.as_str());
+        if chosen.is_none() || is_root {
+            chosen = Some((repo, versions));
+        }
+        if is_root {
+            break;
+        }
+    }
+    let Some((repo, versions)) = chosen else {
+        return ApiError::not_found().into_response();
+    };
+
+    if accepts_html(&headers) {
+        html_response(render_package_page(
+            &config.website,
+            config.signing.is_some(),
+            root_repo,
+            repo,
+            &versions,
+        ))
+    } else {
+        (StatusCode::OK, Json(package_json(repo, &versions))).into_response()
+    }
+}
+
 fn repo_path_prefix(root_repo: Option<&str>, repo: &str) -> String {
     if root_repo == Some(repo) {
         String::new()
@@ -311,40 +372,45 @@ fn render_chips(out: &mut String, chips: &[(&str, String)]) {
     }
 }
 
-fn render_package(out: &mut String, repo_prefix: &str, meta: &PackageMeta) {
-    let summary = meta.summary();
-    let title = package_title(meta);
-    let download_href = html_escape(&format!("{repo_prefix}/{}", meta.filename));
-    let open_href = html_escape(&format!(
-        "sydia://package?name={}",
-        query_encode(&meta.name)
-    ));
-    let install_href = html_escape(&format!(
-        "sydia://queue?install={}",
-        query_encode(&meta.name)
-    ));
+/// Latest record per package name, in index order (newest version first).
+fn latest_packages(packages: &[PackageMeta]) -> Vec<&PackageMeta> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for meta in packages {
+        if seen.insert(meta.name.as_str()) {
+            out.push(meta);
+        }
+    }
+    out
+}
 
+/// Every record for one package name, in index order (newest version first,
+/// then architecture ascending). `packages` is expected to be sorted by
+/// `index::compare_packages`, as returned by `list_packages()`.
+fn versions_of<'a>(packages: &'a [PackageMeta], name: &str) -> Vec<&'a PackageMeta> {
+    packages.iter().filter(|meta| meta.name == name).collect()
+}
+
+/// URL of the package page for `name`.
+fn package_page_href(name: &str) -> String {
+    format!("/packages/{}", query_encode(name))
+}
+
+fn sydia_package_href(name: &str) -> String {
+    format!("sydia://package?name={}", query_encode(name))
+}
+
+fn sydia_install_href(name: &str) -> String {
+    format!("sydia://queue?install={}", query_encode(name))
+}
+
+/// Collapsible technical details for one package record (never contains
+/// e-mail addresses; all values are escaped).
+fn render_tech_details(out: &mut String, meta: &PackageMeta) {
+    let summary = meta.summary();
     let _ = write!(
         out,
-        r#"<li class="package">
-<div class="pkg-head"><h3 class="pkg-title">{}</h3><span class="badge">v{}</span></div>
-<p class="pkg-synopsis">{}</p>
-<p class="pkg-sub">{} · {}</p>
-<div class="pkg-actions"><a class="button button-accent" href="{}">Install with Sydia</a><a class="button" href="{}">View in Sydia</a><a class="link" href="{}">Download .deb</a></div>
-<details class="tech"><summary>Technical details</summary><dl>
-<dt>Package</dt><dd><code>{}</code></dd>
-<dt>Version</dt><dd><code>{}</code></dd>
-<dt>Architecture</dt><dd><code>{}</code></dd>
-<dt>Section</dt><dd>{}</dd>
-<dt>Download size</dt><dd>{}</dd>"#,
-        html_escape(&title),
-        html_escape(&meta.version),
-        html_escape(&summary.description),
-        html_escape(&summary.section),
-        html_escape(&format_size(meta.size)),
-        install_href,
-        open_href,
-        download_href,
+        r#"<details class="tech"><summary>Technical details</summary><dl><dt>Package</dt><dd><code>{}</code></dd><dt>Version</dt><dd><code>{}</code></dd><dt>Architecture</dt><dd><code>{}</code></dd><dt>Section</dt><dd>{}</dd><dt>Download size</dt><dd>{}</dd>"#,
         html_escape(&meta.name),
         html_escape(&meta.version),
         html_escape(&meta.architecture),
@@ -376,7 +442,194 @@ fn render_package(out: &mut String, repo_prefix: &str, meta: &PackageMeta) {
     if let Some(long) = package_long_description(meta) {
         let _ = write!(out, r#"<pre class="desc">{}</pre>"#, html_escape(&long));
     }
-    out.push_str("</details>\n</li>\n");
+    out.push_str("</details>\n");
+}
+
+/// One card on the repository home page: the latest version of a package,
+/// linking to its dedicated page with the full version history.
+fn render_package_card(out: &mut String, meta: &PackageMeta, version_count: usize) {
+    let summary = meta.summary();
+    let title = package_title(meta);
+    let page_href = html_escape(&package_page_href(&meta.name));
+    let install_href = html_escape(&sydia_install_href(&meta.name));
+    let versions_note = if version_count > 1 {
+        format!(" · {version_count} versions")
+    } else {
+        String::new()
+    };
+    let _ = write!(
+        out,
+        r#"<li class="package">
+<div class="pkg-head"><h3 class="pkg-title"><a href="{}">{}</a></h3><span class="badge">v{}</span></div>
+<p class="pkg-synopsis">{}</p>
+<p class="pkg-sub">{} · {}{}</p>
+<div class="pkg-actions"><a class="button button-accent" href="{}">Install with Sydia</a><a class="button" href="{}">Details &amp; versions</a></div>
+</li>
+"#,
+        page_href,
+        html_escape(&title),
+        html_escape(&meta.version),
+        html_escape(&summary.description),
+        html_escape(&summary.section),
+        html_escape(&format_size(meta.size)),
+        html_escape(&versions_note),
+        install_href,
+        page_href,
+    );
+}
+
+/// JSON representation of a package page for non-HTML clients.
+fn package_json(repo: &RepoConfig, versions: &[&PackageMeta]) -> Value {
+    let latest = versions[0];
+    let items: Vec<Value> = versions
+        .iter()
+        .map(|meta| {
+            let summary = meta.summary();
+            json!({
+                "version": meta.version,
+                "architecture": meta.architecture,
+                "filename": meta.filename,
+                "size": meta.size,
+                "section": summary.section,
+                "description": summary.description,
+                "depends": summary.depends,
+                "sha256": meta.sha256,
+            })
+        })
+        .collect();
+    json!({
+        "name": latest.name,
+        "repository": repo.name,
+        "latest": latest.version,
+        "versions": items,
+    })
+}
+
+/// Render the dedicated HTML page for one package: latest version first and
+/// the complete version history below it.
+pub fn render_package_page(
+    website: &WebsiteConfig,
+    signed: bool,
+    root_repo: Option<&str>,
+    repo: &RepoConfig,
+    versions: &[&PackageMeta],
+) -> String {
+    let latest = versions[0];
+    let latest_summary = latest.summary();
+    let title = package_title(latest);
+    let prefix = repo_path_prefix(root_repo, &repo.name);
+    let repo_label = html_escape(&repo.label);
+
+    let mut out = String::with_capacity(4096);
+    out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+    let _ = write!(
+        out,
+        "<title>{} · {} · repository</title>\n<link rel=\"stylesheet\" href=\"{}\">\n</head>\n<body>\n",
+        html_escape(&title),
+        html_escape(&website.title),
+        stylesheet_href()
+    );
+    out.push_str("<header class=\"hero hero-compact\"><div class=\"wrap hero-inner\"><span class=\"brand-mark\" aria-hidden=\"true\">S</span><div class=\"hero-text\">");
+    let _ = write!(
+        out,
+        "<p class=\"eyebrow\">Package · {} repository</p><h1>{}</h1><p class=\"tagline\">{}</p>",
+        repo_label,
+        html_escape(&title),
+        html_escape(&latest_summary.description)
+    );
+    let _ = write!(
+        out,
+        "<div class=\"hero-pills\"><span class=\"badge\">v{}</span><span class=\"chip\"><span class=\"chip-key\">arch</span>{}</span><span class=\"chip\"><span class=\"chip-key\">size</span>{}</span><span class=\"pill{}\">{}</span></div>",
+        html_escape(&latest.version),
+        html_escape(&latest.architecture),
+        html_escape(&format_size(latest.size)),
+        if signed { " pill-ok" } else { " pill-warn" },
+        if signed {
+            "Signed repository"
+        } else {
+            "Unsigned repository"
+        }
+    );
+    out.push_str("</div></div></header>\n<main class=\"wrap\">\n");
+    let _ = writeln!(
+        out,
+        "<p class=\"crumbs\"><a href=\"/#repo-{}\">← Back to {} packages</a></p>",
+        html_escape(&repo.name),
+        repo_label
+    );
+
+    // Featured latest version.
+    out.push_str("<section class=\"panel pkg-detail\">");
+    let _ = write!(
+        out,
+        r#"<div class="pkg-actions"><a class="button button-accent button-large" href="{}">Install with Sydia</a><a class="button button-large" href="{}">View in Sydia</a><a class="link" href="{}/{}">Download .deb</a></div>"#,
+        html_escape(&sydia_install_href(&latest.name)),
+        html_escape(&sydia_package_href(&latest.name)),
+        html_escape(&prefix),
+        html_escape(&latest.filename)
+    );
+    if let Some(long) = package_long_description(latest) {
+        let _ = write!(out, r#"<p class="long-desc">{}</p>"#, html_escape(&long));
+    }
+    render_tech_details(&mut out, latest);
+    out.push_str("</section>\n");
+
+    // Version history (newest first).
+    let _ = write!(
+        out,
+        "<section class=\"versions\"><div class=\"versions-head\"><h2>Version history</h2><span class=\"count\">{} {}</span></div><ul class=\"version-list\">",
+        versions.len(),
+        if versions.len() == 1 {
+            "version"
+        } else {
+            "versions"
+        }
+    );
+    for meta in versions {
+        let is_latest = meta.version == latest.version;
+        let summary = meta.summary();
+        out.push_str("<li class=\"version\"><div class=\"version-head\">");
+        let _ = write!(
+            out,
+            r#"<span class="version-num">v{}</span>"#,
+            html_escape(&meta.version)
+        );
+        if is_latest {
+            out.push_str(r#"<span class="badge badge-latest">Latest</span>"#);
+        }
+        let _ = write!(
+            out,
+            r#"<span class="chip"><span class="chip-key">arch</span>{}</span><span class="chip"><span class="chip-key">size</span>{}</span></div><p class="pkg-sub">{} · {}</p><div class="pkg-actions">"#,
+            html_escape(&meta.architecture),
+            html_escape(&format_size(meta.size)),
+            html_escape(&summary.section),
+            html_escape(&format!("{} {}", meta.name, meta.version)),
+        );
+        if is_latest {
+            let _ = write!(
+                out,
+                r#"<a class="button button-accent" href="{}">Install with Sydia</a><a class="button" href="{}">View in Sydia</a>"#,
+                html_escape(&sydia_install_href(&meta.name)),
+                html_escape(&sydia_package_href(&meta.name))
+            );
+        }
+        let _ = write!(
+            out,
+            r#"<a class="button" href="{}/{}">Download .deb</a></div>"#,
+            html_escape(&prefix),
+            html_escape(&meta.filename)
+        );
+        render_tech_details(&mut out, meta);
+        out.push_str("</li>");
+    }
+    out.push_str("</ul></section>\n");
+
+    let _ = write!(
+        out,
+        "</main>\n<footer class=\"site-footer\"><div class=\"wrap footer-inner\"><p>Powered by <strong>sydia-server {}</strong> · <a href=\"/healthz\">healthz</a> · <a href=\"/\">All packages</a></p></div></footer>\n</body>\n</html>\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    out
 }
 
 fn render_repo(
@@ -440,8 +693,9 @@ fn render_repo(
         );
     } else {
         out.push_str("<ul class=\"package-grid\">");
-        for meta in packages {
-            render_package(out, &prefix, meta);
+        for meta in latest_packages(packages) {
+            let version_count = versions_of(packages, &meta.name).len();
+            render_package_card(out, meta, version_count);
         }
         out.push_str("</ul>");
     }
@@ -664,6 +918,22 @@ pre.desc { margin-top: 10px; white-space: pre-wrap; color: var(--silver); font-s
 .meta-links { margin: 0; font-size: 12.5px; color: var(--steel); }
 .empty { border: 1px dashed var(--hairline-strong); border-radius: var(--radius); padding: 30px 22px; text-align: center; display: grid; gap: 6px; }
 .empty-title { margin: 0; font-size: 19px; font-weight: 800; }
+.hero-compact { padding: 40px 0 26px; }
+.crumbs { margin: 0 0 2px; font-size: 13px; }
+.crumbs a { color: var(--steel); text-decoration: none; }
+.crumbs a:hover { color: var(--white); }
+.pkg-title a { color: inherit; text-decoration: none; }
+.pkg-title a:hover { color: var(--white); text-decoration: underline; text-decoration-color: var(--accent); }
+.pkg-detail { padding: 20px 22px 18px; display: grid; gap: 14px; }
+.long-desc { margin: 0; color: var(--silver); font-size: 15px; line-height: 1.65; white-space: pre-line; }
+.versions { display: grid; gap: 12px; margin-top: 22px; }
+.versions-head { display: flex; align-items: center; gap: 10px; }
+.versions-head h2 { margin: 0; font-size: 22px; font-weight: 800; letter-spacing: -0.02em; }
+.version-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.version { border: 1px solid var(--hairline); border-radius: var(--radius); background: rgba(27,27,34,0.5); padding: 16px 18px; display: grid; gap: 8px; }
+.version-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.version-num { font-family: ui-monospace, Menlo, monospace; font-size: 15px; font-weight: 800; color: var(--white); margin-right: 2px; }
+.badge-latest { border-color: rgba(116,226,166,0.4); background: rgba(116,226,166,0.14); color: var(--ok); }
 .site-footer { border-top: 1px solid var(--hairline); padding: 24px 0 38px; color: var(--steel); font-size: 12.5px; }
 .footer-inner p { margin: 0; }
 @media (max-width: 640px) {

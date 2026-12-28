@@ -1,4 +1,5 @@
-//! Integration tests for the optional repository website at `/`.
+//! Integration tests for the optional repository website (`/`, `/packages/{name}`
+//! and `/assets/website.css`).
 
 mod common;
 
@@ -47,6 +48,24 @@ fn assert_website_security_headers(res: &Res) {
     assert_eq!(header("cache-control"), "no-store");
 }
 
+/// Markup that must never appear raw in a rendered page.
+fn assert_no_live_markup(html: &str) {
+    let lower = html.to_ascii_lowercase();
+    // (Escaped text may contain inert words such as "onerror="; the dangerous
+    // part is the raw tag, which the "no live tag" checks cover.)
+    for forbidden in [
+        "<script",
+        "<form",
+        "style=",
+        "href=\"http",
+        "src=\"http",
+        "href=\"javascript",
+        "src=\"javascript",
+    ] {
+        assert!(!lower.contains(forbidden), "forbidden markup: {forbidden}");
+    }
+}
+
 #[tokio::test]
 async fn website_is_off_by_default_everywhere() {
     let dir = tempfile::tempdir().unwrap();
@@ -59,7 +78,12 @@ async fn website_is_off_by_default_everywhere() {
     assert_eq!(res.error_code(), "not_found");
     assert_hardened(&res);
 
-    for uri in ["/assets/website.css", "/website.css", "/index.html"] {
+    for uri in [
+        "/assets/website.css",
+        "/website.css",
+        "/index.html",
+        "/packages/demo",
+    ] {
         let res = get_accept(&app, uri, Some(BROWSER_ACCEPT)).await;
         assert_eq!(res.status, 404, "{uri}");
         assert_eq!(res.content_type(), "application/json", "{uri}");
@@ -101,7 +125,7 @@ async fn website_serves_html_to_browsers_and_json_to_everyone_else() {
         assert!(!text.contains("<html") && !text.contains("<!doctype"));
     }
 
-    // Browser: HTML document.
+    // Browser: home page HTML.
     let res = get_accept(&app, "/", Some(BROWSER_ACCEPT)).await;
     assert_eq!(res.status, 200);
     assert_website_security_headers(&res);
@@ -117,43 +141,92 @@ async fn website_serves_html_to_browsers_and_json_to_everyone_else() {
     assert!(!html.contains("pill-ok"));
     assert!(html.contains("pill-warn"));
     assert!(html.contains("Unsigned repository"));
-    assert!(html.contains("https://repo.example.test/main/ stable main"));
     assert!(html.contains("deb [trusted=yes] https://repo.example.test/main/ stable main"));
+    // One card per package, linking to its dedicated page and version history.
     assert!(html.contains("demo"));
-    assert!(html.contains("1.0-1"));
-    assert!(html.contains(r#"href="/main/pool/main/d/demo/demo_1.0-1_iphoneos-arm64.deb""#));
-    // sydia:// deep links: add-repository (encoded params) and per package.
+    assert!(html.contains("v1.0-1"));
+    assert!(html.contains(r#"href="/packages/demo""#));
+    assert!(html.contains("Details &amp; versions"));
+    assert!(html.contains(r#"href="sydia://queue?install=demo""#));
+    assert!(html.contains("Install with Sydia"));
     assert!(html.contains(
         r#"href="sydia://source?url=https%3A%2F%2Frepo.example.test%2Fmain&amp;suite=stable&amp;components=main&amp;label=Sydia""#
     ));
-    assert!(html.contains(r#"href="sydia://package?name=demo""#));
-    assert!(html.contains(r#"href="sydia://queue?install=demo""#));
     assert!(html.contains("Add to Sydia"));
-    assert!(html.contains("Install with Sydia"));
-    assert!(html.contains("View in Sydia"));
+    // Technical metadata and Sydia package links live on the package page.
+    assert!(!html.contains("<dt>"));
+    assert!(!html.contains("sydia://package"));
+    assert!(!html.contains("demo_1.0-1_iphoneos-arm64.deb"));
+    assert_no_live_markup(&html);
     // Maintainer e-mail addresses are never rendered.
     assert!(!html.contains("tests@example.invalid"));
-    assert!(html.contains("<dt>Maintainer</dt><dd>Sydia Tests</dd>"));
-    // No scripts, inline styles, forms, event handlers or absolute external links.
-    let lower = html.to_ascii_lowercase();
-    for forbidden in [
-        "<script",
-        "<form",
-        "style=",
-        "onclick",
-        "onerror",
-        "onload",
-        "javascript:",
-        "href=\"http",
-        "src=\"http",
-    ] {
-        assert!(!lower.contains(forbidden), "forbidden markup: {forbidden}");
-    }
     // Unsigned repositories do not advertise a keyring.
     assert!(!html.contains("sydia-archive-keyring.gpg"));
     let keyring = get_accept(&app, "/main/sydia-archive-keyring.gpg", None).await;
     assert_eq!(keyring.status, 404);
     assert_eq!(keyring.content_type(), "application/json");
+
+    // Browser: dedicated package page with version history.
+    let page = get_accept(&app, "/packages/demo", Some(BROWSER_ACCEPT)).await;
+    assert_eq!(page.status, 200);
+    assert_website_security_headers(&page);
+    let phtml = page.text();
+    assert!(phtml.starts_with("<!doctype html>"));
+    assert!(phtml.contains("<title>demo · Sydia Repository · repository</title>"));
+    assert!(phtml.contains("Version history"));
+    assert!(phtml.contains("1 version"));
+    assert!(phtml.contains("v1.0-1"));
+    assert!(phtml.contains("badge-latest"));
+    assert!(phtml.contains(">Latest<"));
+    assert!(phtml.contains(r#"href="/main/pool/main/d/demo/demo_1.0-1_iphoneos-arm64.deb""#));
+    assert!(phtml.contains(r#"href="sydia://queue?install=demo""#));
+    assert!(phtml.contains(r#"href="sydia://package?name=demo""#));
+    assert!(phtml.contains("Install with Sydia"));
+    assert!(phtml.contains("View in Sydia"));
+    assert!(phtml.contains("Download .deb"));
+    assert!(phtml.contains("<dt>Maintainer</dt><dd>Sydia Tests</dd>"));
+    assert!(phtml.contains("Architecture"));
+    assert!(!phtml.contains("tests@example.invalid"));
+    assert!(phtml.contains(r#"href="/#repo-main""#));
+    assert_no_live_markup(&phtml);
+
+    // Non-HTML clients get a JSON summary of the same package.
+    for accept in [None, Some("application/json")] {
+        let json_res = get_accept(&app, "/packages/demo", accept).await;
+        assert_eq!(json_res.status, 200, "accept={accept:?}");
+        assert_eq!(json_res.content_type(), "application/json");
+        assert_eq!(json_res.headers.get("cache-control").unwrap(), "no-store");
+        let body = json_res.json();
+        assert_eq!(body["name"], "demo");
+        assert_eq!(body["repository"], "main");
+        assert_eq!(body["latest"], "1.0-1");
+        assert_eq!(body["versions"][0]["version"], "1.0-1");
+        assert_eq!(body["versions"][0]["architecture"], "iphoneos-arm64");
+        assert_eq!(
+            body["versions"][0]["filename"],
+            "pool/main/d/demo/demo_1.0-1_iphoneos-arm64.deb"
+        );
+        assert_eq!(body["versions"].as_array().unwrap().len(), 1);
+        let text = json_res.text().to_ascii_lowercase();
+        assert!(!text.contains("<html") && !text.contains("<!doctype"));
+    }
+
+    // Unknown, invalid and traversal-shaped package names are JSON 404s.
+    for uri in [
+        "/packages/nope",
+        "/packages/Bad_Name",
+        "/packages/demo%2f..%2fdemo",
+        "/packages/..%2f..%2fetc%2fpasswd",
+    ] {
+        let res = get_accept(&app, uri, Some(BROWSER_ACCEPT)).await;
+        assert!(
+            matches!(res.status.as_u16(), 400 | 404),
+            "{uri} returned {}",
+            res.status
+        );
+        assert_eq!(res.content_type(), "application/json", "{uri}");
+        assert_hardened(&res);
+    }
 
     // Stylesheet.
     let css = get_accept(&app, "/assets/website.css", Some("text/css,*/*;q=0.1")).await;
@@ -164,6 +237,79 @@ async fn website_serves_html_to_browsers_and_json_to_everyone_else() {
         "public, max-age=3600"
     );
     assert_eq!(css.text(), WEBSITE_CSS);
+}
+
+#[tokio::test]
+async fn package_page_groups_versions_and_shows_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path(), 16 * 1024 * 1024);
+    cfg.website = enabled_website();
+    let app = test_app_with(cfg, TEST_TOKEN);
+
+    // Two versions of the same package: the home page lists it once (latest),
+    // the package page lists the full history, newest first.
+    for version in ["1.0.0", "1.0.1"] {
+        let deb = make_deb("demo", version, "iphoneos-arm64");
+        let res = send_read(&app, upload_request("/api/v1/repos/main/packages", &deb)).await;
+        assert_eq!(res.status, 201);
+    }
+    // A different package stays on its own card.
+    let other = make_deb("other", "2.0", "iphoneos-arm64");
+    assert_eq!(
+        send_read(&app, upload_request("/api/v1/repos/main/packages", &other))
+            .await
+            .status,
+        201
+    );
+
+    let home = get_accept(&app, "/", Some(BROWSER_ACCEPT)).await;
+    assert_eq!(home.status, 200);
+    let html = home.text();
+    assert_eq!(
+        html.matches(r#"<li class="package">"#).count(),
+        2,
+        "one card per package, not per version"
+    );
+    assert_eq!(
+        html.matches(r#"href="/packages/demo""#).count(),
+        2,
+        "title link + button"
+    );
+    assert!(html.contains("v1.0.1"));
+    assert!(html.contains("2 versions"));
+    assert!(
+        !html.contains("v1.0.0"),
+        "home shows only the latest version"
+    );
+    assert!(html.contains("v2.0"));
+    assert!(!html.contains("demo_1.0.0_iphoneos-arm64.deb"));
+
+    let page = get_accept(&app, "/packages/demo", Some(BROWSER_ACCEPT)).await;
+    assert_eq!(page.status, 200);
+    assert_website_security_headers(&page);
+    let phtml = page.text();
+    assert!(phtml.contains("Version history"));
+    assert!(phtml.contains("2 versions"));
+    let newer = phtml.find("v1.0.1").expect("newer version");
+    let older = phtml.find("v1.0.0").expect("older version");
+    assert!(newer < older, "version history must be newest first");
+    assert_eq!(phtml.matches("badge-latest").count(), 1, "one Latest badge");
+    assert!(phtml.contains(r#"href="/main/pool/main/d/demo/demo_1.0.1_iphoneos-arm64.deb""#));
+    assert!(phtml.contains(r#"href="/main/pool/main/d/demo/demo_1.0.0_iphoneos-arm64.deb""#));
+    assert!(phtml.contains(r#"href="sydia://queue?install=demo""#));
+    assert!(phtml.contains(r#"href="sydia://package?name=demo""#));
+
+    let json = get_accept(&app, "/packages/demo", Some("application/json")).await;
+    assert_eq!(json.status, 200);
+    let body = json.json();
+    assert_eq!(body["latest"], "1.0.1");
+    let versions: Vec<&str> = body["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["version"].as_str().unwrap())
+        .collect();
+    assert_eq!(versions, ["1.0.1", "1.0.0"]);
 }
 
 #[tokio::test]
@@ -197,40 +343,59 @@ Description: Synopsis </p><script>alert('x')</script>\n\
         published.text()
     );
 
+    // Home page: config title/description, package title, synopsis and section.
     let res = get_accept(&app, "/", Some(BROWSER_ACCEPT)).await;
     assert_eq!(res.status, 200);
     assert_website_security_headers(&res);
     let html = res.text();
-
-    // Dynamic text is present, but only in escaped form.
     for escaped in [
         "Repo &lt;b&gt;Site&lt;/b&gt; &amp; &quot;Friends&quot;",
         "Desc &lt;script&gt;alert(2)&lt;/script&gt;",
         "&lt;b&gt;Evil&lt;/b&gt; &amp; Co",
         "&lt;i&gt;Tweaks&lt;/i&gt;",
-        "&quot;&gt;&lt;img src=x onerror=alert(1)&gt;",
-        "&lt;svg onload=alert(1)&gt;",
         "Synopsis &lt;/p&gt;&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;",
-        "Long &lt;iframe src=&quot;javascript:alert(1)&quot;&gt; line &amp; more",
     ] {
-        assert!(html.contains(escaped), "missing escaped output: {escaped}");
+        assert!(
+            html.contains(escaped),
+            "missing escaped output on home: {escaped}"
+        );
     }
-
-    // No raw tag from any untrusted value survives anywhere in the document.
-    let lower = html.to_ascii_lowercase();
     for forbidden in [
         "<script", "<img", "<iframe", "<svg", "<b>", "<i>", "<b>evil", "<b>site",
     ] {
-        assert!(!lower.contains(forbidden), "raw markup leaked: {forbidden}");
+        assert!(
+            !html.to_ascii_lowercase().contains(forbidden),
+            "raw markup leaked on home: {forbidden}"
+        );
     }
-    // "javascript:" may remain as escaped text, but never in a live attribute.
-    assert!(!lower.contains("href=\"javascript"));
-    assert!(!lower.contains("src=\"javascript"));
-    // The only tags are the server's own template tags; the only attributes
-    // with URLs point at same-origin paths or the stylesheet. (Escaped text
-    // such as `&lt;img src=x&gt;` may contain "src=" as inert plain text.)
-    assert!(!lower.contains("href=\"http"));
-    assert!(!lower.contains("style="));
+    assert_no_live_markup(&html);
+
+    // Package page: maintainer, dependency and long description escape too.
+    let page = get_accept(&app, "/packages/com.example.hostile", Some(BROWSER_ACCEPT)).await;
+    assert_eq!(page.status, 200);
+    assert_website_security_headers(&page);
+    let phtml = page.text();
+    for escaped in [
+        "Repo &lt;b&gt;Site&lt;/b&gt; &amp; &quot;Friends&quot;",
+        "&quot;&gt;&lt;img src=x onerror=alert(1)&gt;",
+        "&lt;svg onload=alert(1)&gt;",
+        "Long &lt;iframe src=&quot;javascript:alert(1)&quot;&gt; line &amp; more",
+        "Synopsis &lt;/p&gt;&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;",
+    ] {
+        assert!(
+            phtml.contains(escaped),
+            "missing escaped output on package page: {escaped}"
+        );
+    }
+    for forbidden in [
+        "<script", "<img", "<iframe", "<svg", "<b>", "<i>", "<b>evil", "<b>site",
+    ] {
+        assert!(
+            !phtml.to_ascii_lowercase().contains(forbidden),
+            "raw markup leaked on package page: {forbidden}"
+        );
+    }
+    assert_no_live_markup(&phtml);
 }
 
 #[tokio::test]
@@ -251,6 +416,10 @@ async fn website_handles_many_repositories_and_empty_repos_safely() {
     assert!(html.contains("deb [trusted=yes] /main/ stable main"));
     // Without a public base URL no absolute sydia://source link can be built.
     assert!(!html.contains("sydia://source"));
+    let missing = get_accept(&app, "/packages/demo", Some(BROWSER_ACCEPT)).await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.content_type(), "application/json");
+    assert_hardened(&missing);
 }
 
 #[tokio::test]
@@ -339,7 +508,7 @@ async fn root_repo_serves_apt_content_at_host_root() {
     }
 
     // Website now advertises the host root: no /main/ in source lines, deep
-    // links, download links or (unsigned) APT instructions.
+    // links or (unsigned) APT instructions.
     let page = get_accept(&app, "/", Some(BROWSER_ACCEPT)).await;
     assert_eq!(page.status, 200);
     let html = page.text();
@@ -348,9 +517,17 @@ async fn root_repo_serves_apt_content_at_host_root() {
     assert!(html.contains(
         r#"href="sydia://source?url=https%3A%2F%2Frepo.example.test&amp;suite=stable&amp;components=main&amp;label=Sydia""#
     ));
-    assert!(html.contains(r#"href="/pool/main/d/demo/demo_1.0-1_iphoneos-arm64.deb""#));
+    assert!(html.contains(r#"href="/packages/demo""#));
     assert!(html.contains(r#"href="/dists/stable/Release""#));
     assert!(!html.contains(r#"href="/main/"#));
+
+    // The package page links to root pool files too.
+    let pkg_page = get_accept(&app, "/packages/demo", Some(BROWSER_ACCEPT)).await;
+    assert_eq!(pkg_page.status, 200);
+    let phtml = pkg_page.text();
+    assert!(phtml.contains(r#"href="/pool/main/d/demo/demo_1.0-1_iphoneos-arm64.deb""#));
+    assert!(!phtml.contains("/main/pool/"));
+    assert!(!phtml.contains("https://repo.example.test/main"));
 }
 
 #[tokio::test]
