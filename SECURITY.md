@@ -43,6 +43,13 @@ uploaded `.deb` itself is treated as hostile.
   handlers, and loads only the same-origin `/assets/website.css`. Regression
   tests upload a package whose control fields are full of tags, quotes and
   event handlers and assert that no raw markup reaches the page.
+- Maintainer e-mail addresses are never rendered: `Name <address>` is reduced
+  to `Name` (and address-only maintainers are omitted), so edge e-mail
+  obfuscation services cannot inject decoder scripts that the CSP would block.
+- The only outbound links on the page are `sydia://` deep links
+  (`source`, `queue`, `package`). They are inert navigation hints: Sydia
+  validates the repository URL and requires an explicit in-app confirmation
+  before anything is added, refreshed, queued or installed.
 - Error messages come from a fixed catalogue of static strings. Package names,
   versions, paths, headers, gpg stderr and parser diagnostics are never echoed
   in HTTP responses, so injected markup in an upload or URL cannot be reflected.

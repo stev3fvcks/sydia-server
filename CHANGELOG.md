@@ -6,6 +6,30 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Repository website links into Sydia with `sydia://` deep links: an
+  **Add to Sydia** button per repository (`sydia://source?url=…&suite=…&components=…&label=…`),
+  plus **Install with Sydia** (`sydia://queue?install=<name>`) and **View in
+  Sydia** (`sydia://package?name=<name>`) on every package card. Query values
+  are percent-encoded (`%20`, not `+`).
+
+### Changed
+
+- Redesigned the repository website as a friendly package catalogue: hero with
+  brand mark and status pills, package cards with title, version badge,
+  synopsis, size and primary actions, and raw metadata (`Depends`, maintainer,
+  file path, `Release`/`Packages` links, APT source lines, keyring download)
+  moved behind collapsed "Technical details" and "Use this repository with
+  APT" panels.
+
+### Fixed
+
+- Maintainer e-mail addresses are no longer printed on the website (display
+  name only). Cloudflare Email Address Obfuscation rewrote the address into a
+  literal `[email protected]` placeholder whose decoder script was blocked by
+  the website CSP; with the address omitted the artefact cannot occur.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

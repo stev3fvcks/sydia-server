@@ -6,11 +6,19 @@
 //!
 //! * every dynamic value (config text, repository metadata and package control
 //!   fields) passes through [`html_escape`] before it reaches the document;
+//! * e-mail addresses are never rendered (maintainers are shown by display
+//!   name only), so edge features such as Cloudflare Email Address Obfuscation
+//!   have nothing to rewrite and the page stays clean under a script-free CSP;
 //! * the page contains no scripts, no forms, no inline styles and no inline
 //!   event handlers — the only stylesheet is `/assets/website.css`, served by
 //!   this server, and the CSP locks the page down accordingly;
 //! * clients that do not send `Accept: text/html` (curl, API clients) receive a
 //!   small JSON index instead, so `/` is never HTML for non-web clients.
+//!
+//! The page links into Sydia with the `sydia://` URL scheme:
+//! `sydia://source?…` (add repository, with in-app confirmation),
+//! `sydia://queue?install=…` (queue an install for review) and
+//! `sydia://package?name=…` (open a package page).
 
 use crate::config::{RepoConfig, WebsiteConfig};
 use crate::deb822;
@@ -53,6 +61,42 @@ pub fn html_escape(input: &str) -> String {
     out
 }
 
+/// Percent-encode a query-string value (RFC 3986 unreserved characters stay
+/// literal, everything else becomes `%XX`). Unlike form encoding, spaces become
+/// `%20` rather than `+`, so `URLComponents`-based clients such as Sydia decode
+/// the value correctly.
+pub fn query_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Deep link that asks Sydia to add this repository. Sydia shows a
+/// confirmation sheet with the parsed repository before anything happens.
+fn sydia_source_href(base: &str, repo: &RepoConfig) -> String {
+    let mut href = format!("sydia://source?url={}", query_encode(base));
+    if let Some(suite) = repo.suites.first() {
+        let _ = write!(href, "&suite={}", query_encode(suite));
+    }
+    if !repo.components.is_empty() {
+        let _ = write!(
+            href,
+            "&components={}",
+            query_encode(&repo.components.join(","))
+        );
+    }
+    if !repo.label.is_empty() {
+        let _ = write!(href, "&label={}", query_encode(&repo.label));
+    }
+    href
+}
+
 /// True when the `Accept` header asks for an HTML document.
 pub fn accepts_html(headers: &HeaderMap) -> bool {
     headers
@@ -65,6 +109,37 @@ pub fn accepts_html(headers: &HeaderMap) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+/// Maintainer display name without any e-mail address.
+///
+/// `"Name <user@example.com>"` becomes `"Name"`; an address-only maintainer
+/// yields `None` so nothing is rendered. Values without an e-mail-like
+/// `<...>` part are returned untouched (and escaped later), which keeps
+/// hostile control-field fixtures observable in tests.
+pub fn display_maintainer(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(open) = trimmed.find('<') {
+        if let Some(close_rel) = trimmed[open..].find('>') {
+            let inside = &trimmed[open + 1..open + close_rel];
+            if inside.contains('@') {
+                let name = trimmed[..open].trim();
+                return if name.is_empty() {
+                    None
+                } else {
+                    Some(name.to_string())
+                };
+            }
+        }
+    }
+    // A bare address (no angle brackets) is never shown either.
+    if trimmed.contains('@') && !trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 fn html_response(body: String) -> Response {
@@ -175,17 +250,95 @@ fn package_long_description(meta: &PackageMeta) -> Option<String> {
     }
 }
 
-fn render_chips(label: &str, values: &[String]) -> String {
-    let mut out = String::new();
-    for value in values {
+/// Human-friendly byte size: `980 bytes`, `512 KB`, `2.3 MB`.
+fn format_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        let tenths = (bytes * 10 + 512 * 1024) / (1024 * 1024);
+        format!("{}.{} MB", tenths / 10, tenths % 10)
+    } else if bytes >= 1024 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+fn render_chips(out: &mut String, chips: &[(&str, String)]) {
+    for (key, value) in chips {
         let _ = write!(
             out,
             r#"<span class="chip"><span class="chip-key">{}</span>{}</span>"#,
-            html_escape(label),
+            html_escape(key),
             html_escape(value)
         );
     }
-    out
+}
+
+fn render_package(out: &mut String, repo: &str, meta: &PackageMeta) {
+    let summary = meta.summary();
+    let title = package_title(meta);
+    let download_href = html_escape(&format!("/{}/{}", repo, meta.filename));
+    let open_href = html_escape(&format!(
+        "sydia://package?name={}",
+        query_encode(&meta.name)
+    ));
+    let install_href = html_escape(&format!(
+        "sydia://queue?install={}",
+        query_encode(&meta.name)
+    ));
+
+    let _ = write!(
+        out,
+        r#"<li class="package">
+<div class="pkg-head"><h3 class="pkg-title">{}</h3><span class="badge">v{}</span></div>
+<p class="pkg-synopsis">{}</p>
+<p class="pkg-sub">{} · {}</p>
+<div class="pkg-actions"><a class="button button-accent" href="{}">Install with Sydia</a><a class="button" href="{}">View in Sydia</a><a class="link" href="{}">Download .deb</a></div>
+<details class="tech"><summary>Technical details</summary><dl>
+<dt>Package</dt><dd><code>{}</code></dd>
+<dt>Version</dt><dd><code>{}</code></dd>
+<dt>Architecture</dt><dd><code>{}</code></dd>
+<dt>Section</dt><dd>{}</dd>
+<dt>Download size</dt><dd>{}</dd>"#,
+        html_escape(&title),
+        html_escape(&meta.version),
+        html_escape(&summary.description),
+        html_escape(&summary.section),
+        html_escape(&format_size(meta.size)),
+        install_href,
+        open_href,
+        download_href,
+        html_escape(&meta.name),
+        html_escape(&meta.version),
+        html_escape(&meta.architecture),
+        html_escape(&summary.section),
+        html_escape(&format_size(meta.size)),
+    );
+    if let Some(installed) = meta.installed_size {
+        let _ = write!(out, "<dt>Installed size</dt><dd>{} KB</dd>", installed);
+    }
+    if let Some(maintainer) = meta.maintainer.as_deref().and_then(display_maintainer) {
+        let _ = write!(
+            out,
+            "<dt>Maintainer</dt><dd>{}</dd>",
+            html_escape(&maintainer)
+        );
+    }
+    if !summary.depends.is_empty() {
+        let _ = write!(
+            out,
+            "<dt>Depends</dt><dd><code>{}</code></dd>",
+            html_escape(&summary.depends)
+        );
+    }
+    let _ = write!(
+        out,
+        "<dt>File</dt><dd><code>{}</code></dd></dl>",
+        html_escape(&meta.filename)
+    );
+    if let Some(long) = package_long_description(meta) {
+        let _ = write!(out, r#"<pre class="desc">{}</pre>"#, html_escape(&long));
+    }
+    out.push_str("</details>\n</li>\n");
 }
 
 fn render_repo(
@@ -199,41 +352,72 @@ fn render_repo(
     let base = repo_base(website, &repo.name);
     let base_escaped = html_escape(&base);
     let components = repo.components.join(" ");
+    let package_count = packages.len();
 
     let _ = write!(
         out,
         r#"<article class="repo" id="repo-{}">
-<div class="repo-head"><div><h2>{}</h2><p class="repo-origin">origin {} · repo <code>{}</code></p></div><span class="chip mono">{} {}</span></div>
-<p class="muted">{}</p>
-<div class="chips">"#,
+<div class="repo-head"><div><p class="kicker">{} repository</p><h2>{}</h2><p class="repo-desc">{}</p></div>"#,
         name,
-        html_escape(&repo.label),
         html_escape(&repo.origin),
-        name,
-        packages.len(),
-        if packages.len() == 1 {
-            "package"
-        } else {
-            "packages"
-        },
+        html_escape(&repo.label),
         html_escape(&repo.description),
     );
-    out.push_str(&render_chips("suite", &repo.suites));
-    out.push_str(&render_chips("component", &repo.components));
-    out.push_str(&render_chips("arch", &repo.architectures));
-    out.push_str("</div>\n");
-
-    // Instructions panel.
-    out.push_str(r#"<section class="panel"><h3>Use this repository</h3>"#);
-    if website.base_url.is_none() {
-        out.push_str(
-            r#"<p class="muted">Set <code>website.base_url</code> in the server configuration to show full https:// URLs.</p>"#,
+    if let Some(base_url) = &website.base_url {
+        let href = sydia_source_href(&format!("{base_url}/{}", repo.name), repo);
+        let _ = write!(
+            out,
+            r#"<a class="button button-accent button-large" href="{}">Add to Sydia</a>"#,
+            html_escape(&href)
         );
     }
+    out.push_str("</div>\n<div class=\"chips\">");
+    let mut chips: Vec<(&str, String)> = vec![("packages", package_count.to_string())];
+    for arch in &repo.architectures {
+        chips.push(("for", arch.clone()));
+    }
+    if let Some(suite) = repo.suites.first() {
+        chips.push(("suite", suite.clone()));
+    }
+    render_chips(out, &chips);
+    out.push_str("</div>\n");
+    if website.base_url.is_none() {
+        out.push_str(
+            r#"<p class="note">Set <code>website.base_url</code> in the server configuration to show full https:// URLs and the Add to Sydia button.</p>"#,
+        );
+    }
+    if website.base_url.is_some() {
+        out.push_str(
+            r#"<p class="note">Tap <strong>Add to Sydia</strong> on an iPhone or iPad with Sydia installed. Nothing is added until you confirm inside the app; this page only sends a <code>sydia://</code> link.</p>"#,
+        );
+    }
+
+    // Packages: friendly cards first, raw metadata behind "Technical details".
+    out.push_str("<section class=\"packages\">");
+    if packages.is_empty() {
+        out.push_str(
+            r#"<div class="empty"><p class="empty-title">No packages yet</p><p class="note">This repository has not published any packages. Check back soon.</p></div>"#,
+        );
+    } else {
+        out.push_str("<ul class=\"package-grid\">");
+        for meta in packages {
+            render_package(out, &repo.name, meta);
+        }
+        out.push_str("</ul>");
+    }
+    out.push_str("</section>\n");
+
+    // Everything technical lives in a collapsed panel below the cards.
+    out.push_str(
+        r#"<details class="tech-panel"><summary>Use this repository with APT or other package managers</summary><div class="tech-body">"#,
+    );
     if signed {
-        let keyring_path = format!("/{}/{}", repo.name, crate::index::KEYRING_FILE_NAME);
-        let keyring_href = html_escape(&keyring_path);
-        out.push_str(r#"<p class="muted">This repository is GPG-signed. Import the archive keyring, then add the source:</p><pre><code>"#);
+        let keyring_href = html_escape(&format!(
+            "/{}/{}",
+            repo.name,
+            crate::index::KEYRING_FILE_NAME
+        ));
+        out.push_str(r#"<p class="note">This is a signed repository: the indexes are GPG-signed and the archive keyring is published alongside them. Install the keyring, then add the source:</p><pre><code>"#);
         let _ = write!(
             out,
             "curl -fsSL {}/{} -o /etc/apt/keyrings/sydia.gpg",
@@ -252,7 +436,7 @@ fn render_repo(
         out.push_str("</code></pre>");
         let _ = write!(
             out,
-            r#"<p class="muted">Archive keyring: <a href="{}">{}</a> · In Sydia, open Sources, tap + and paste <code>{}</code> (suite <code>{}</code>, component <code>{}</code>).</p>"#,
+            r#"<p class="note">Archive keyring: <a href="{}">{}</a>. In Sydia you can also open Sources, tap + and paste <code>{}</code> (suite <code>{}</code>, component <code>{}</code>).</p>"#,
             keyring_href,
             html_escape(crate::index::KEYRING_FILE_NAME),
             base_escaped,
@@ -260,7 +444,7 @@ fn render_repo(
             html_escape(&components)
         );
     } else {
-        out.push_str(r#"<p class="muted">This repository is not GPG-signed yet. APT clients need <code>trusted=yes</code> over HTTPS:</p><pre><code>"#);
+        out.push_str(r#"<p class="note">This repository is not GPG-signed yet, so APT clients need <code>trusted=yes</code> over HTTPS:</p><pre><code>"#);
         for (index, suite) in repo.suites.iter().enumerate() {
             if index > 0 {
                 out.push('\n');
@@ -275,76 +459,23 @@ fn render_repo(
         }
         let _ = write!(
             out,
-            r#"</code></pre><p class="muted">In Sydia, open Sources, tap + and paste <code>{}</code> (suite <code>{}</code>, component <code>{}</code>).</p>"#,
+            r#"</code></pre><p class="note">In Sydia you can also open Sources, tap + and paste <code>{}</code> (suite <code>{}</code>, component <code>{}</code>).</p>"#,
             base_escaped,
             html_escape(&repo.suites[0]),
             html_escape(&components)
         );
     }
-    out.push_str("</section>\n");
-
-    // Packages panel.
     let _ = write!(
         out,
-        r#"<section class="panel"><h3>Packages <span class="count">{}</span></h3>"#,
-        packages.len()
+        r#"<p class="meta-links"><a href="/{}/dists/{}/Release">Release file</a> · <a href="/{}/dists/{}/{}/binary-{}/Packages">Packages index</a> · <a href="/healthz">healthz</a></p>"#,
+        name,
+        html_escape(&repo.suites[0]),
+        name,
+        html_escape(&repo.suites[0]),
+        html_escape(&repo.components[0]),
+        html_escape(&repo.architectures[0])
     );
-    if packages.is_empty() {
-        out.push_str(
-            r#"<p class="muted">No packages have been published to this repository yet.</p>"#,
-        );
-    } else {
-        out.push_str(r#"<ul class="packages">"#);
-        for meta in packages {
-            let summary = meta.summary();
-            let title = package_title(meta);
-            let href = html_escape(&format!("/{}/{}", repo.name, meta.filename));
-            let _ = write!(
-                out,
-                r#"<li class="package">
-<div class="pkg-line"><span class="pkg-title">{}</span><code class="pkg-id">{} {} · {}</code></div>
-<p class="pkg-synopsis">{}</p>
-<div class="pkg-meta"><span>section: {}</span><span>size: {} bytes</span>"#,
-                html_escape(&title),
-                html_escape(&meta.name),
-                html_escape(&meta.version),
-                html_escape(&meta.architecture),
-                html_escape(&summary.description),
-                html_escape(&summary.section),
-                meta.size,
-            );
-            if let Some(installed) = meta.installed_size {
-                let _ = write!(out, "<span>installed: {} KiB</span>", installed);
-            }
-            if let Some(maintainer) = &meta.maintainer {
-                let _ = write!(out, "<span>maintainer: {}</span>", html_escape(maintainer));
-            }
-            out.push_str("</div>");
-            if !summary.depends.is_empty() {
-                let _ = write!(
-                    out,
-                    r#"<p class="pkg-deps">depends: <code>{}</code></p>"#,
-                    html_escape(&summary.depends)
-                );
-            }
-            if let Some(long) = package_long_description(meta) {
-                let _ = write!(
-                    out,
-                    r#"<details><summary>Full description</summary><pre class="desc">{}</pre></details>"#,
-                    html_escape(&long)
-                );
-            }
-            let _ = write!(
-                out,
-                r#"<p class="pkg-actions"><a class="button" href="{}">Download .deb</a> <code class="pkg-path">{}</code></p>
-</li>"#,
-                href,
-                html_escape(&meta.filename)
-            );
-        }
-        out.push_str("</ul>");
-    }
-    out.push_str("</section>\n</article>\n");
+    out.push_str("</div></details>\n</article>\n");
 }
 
 /// Render the complete HTML page. Pure function so it can be unit tested with
@@ -354,38 +485,47 @@ pub fn render_page(
     signed: bool,
     repos: &[(&RepoConfig, Vec<PackageMeta>)],
 ) -> String {
+    let total_packages: usize = repos.iter().map(|(_, packages)| packages.len()).sum();
     let mut out = String::with_capacity(4096);
     out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
     let _ = write!(
         out,
-        "<title>{} · sydia-server</title>\n<link rel=\"stylesheet\" href=\"{}\">\n</head>\n<body>\n",
+        "<title>{} · repository</title>\n<link rel=\"stylesheet\" href=\"{}\">\n</head>\n<body>\n",
         html_escape(&website.title),
         STYLESHEET_PATH
     );
-    out.push_str("<header class=\"site-header\"><div class=\"wrap header-inner\"><div class=\"brand\"><span class=\"brand-mark\" aria-hidden=\"true\">S</span><div>");
+    out.push_str("<header class=\"hero\"><div class=\"wrap hero-inner\"><span class=\"brand-mark\" aria-hidden=\"true\">S</span><div class=\"hero-text\">");
     let _ = write!(
         out,
-        "<p class=\"eyebrow\">APT repository · sydia-server {}</p><h1>{}</h1>",
+        "<p class=\"eyebrow\">Package repository · powered by sydia-server {}</p><h1>{}</h1>",
         env!("CARGO_PKG_VERSION"),
         html_escape(&website.title)
     );
     if let Some(description) = &website.description {
         let _ = write!(out, "<p class=\"tagline\">{}</p>", html_escape(description));
     }
-    out.push_str("</div></div>");
     let _ = write!(
         out,
-        "<span class=\"pill{}\">{}</span></div></header>\n<main class=\"wrap\">\n",
-        if signed { " pill-ok" } else { "" },
+        "<div class=\"hero-pills\"><span class=\"pill{}\">{}</span><span class=\"pill\">{} {}</span><span class=\"pill\">{} {}</span></div>",
+        if signed { " pill-ok" } else { " pill-warn" },
         if signed {
-            "signed repository"
+            "Signed repository"
         } else {
-            "unsigned repository"
+            "Unsigned repository"
+        },
+        total_packages,
+        if total_packages == 1 { "package" } else { "packages" },
+        repos.len(),
+        if repos.len() == 1 {
+            "repository"
+        } else {
+            "repositories"
         }
     );
+    out.push_str("</div></div></header>\n<main class=\"wrap\">\n");
     if repos.is_empty() {
         out.push_str(
-            "<section class=\"panel\"><p class=\"muted\">No repositories are configured.</p></section>\n",
+            "<div class=\"empty\"><p class=\"empty-title\">No repositories yet</p><p class=\"note\">No repositories are configured on this server.</p></div>\n",
         );
     }
     for (repo, packages) in repos {
@@ -404,68 +544,105 @@ pub fn render_page(
 pub const WEBSITE_CSS: &str = r#"/* sydia-server repository website — self-contained stylesheet. */
 :root {
   --ink: #07070b; --surface: #0d0d13; --graphite: #1b1b22; --hairline: rgba(255,255,255,0.1);
-  --steel: #9898a2; --silver: #d0d0d6; --white: #fff; --accent: #8060fb; --accent-2: #a85cf2;
-  --ok: #74e2a6; --radius: 16px;
+  --hairline-strong: rgba(255,255,255,0.22); --steel: #9898a2; --silver: #d0d0d6; --white: #fff;
+  --accent: #8060fb; --accent-2: #a85cf2; --ok: #74e2a6; --warn: #ffb85c; --radius: 18px;
 }
 * { box-sizing: border-box; }
-html { color-scheme: dark; }
+html { color-scheme: dark; scroll-behavior: smooth; }
 body {
-  margin: 0; color: var(--white); line-height: 1.6; font-size: 16px;
+  margin: 0; color: var(--white); line-height: 1.6; font-size: 16px; overflow-x: hidden;
   font-family: ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  background: radial-gradient(ellipse 60% 40% at 80% 0%, rgba(128,96,251,0.22), transparent 65%), radial-gradient(ellipse 40% 30% at 10% 0%, rgba(255,255,255,0.06), transparent 70%), var(--ink);
+  background:
+    radial-gradient(ellipse 55% 38% at 82% 0%, rgba(128,96,251,0.26), transparent 65%),
+    radial-gradient(ellipse 40% 30% at 8% 0%, rgba(255,255,255,0.07), transparent 70%),
+    var(--ink);
 }
 a { color: var(--silver); text-decoration-color: rgba(255,255,255,0.25); text-underline-offset: 3px; }
 a:hover { color: var(--white); text-decoration-color: var(--accent); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
 code, pre, .mono { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace; }
-.wrap { width: min(100% - 40px, 960px); margin-inline: auto; }
-.site-header { padding: 40px 0 26px; border-bottom: 1px solid var(--hairline); }
-.header-inner { display: flex; align-items: flex-start; gap: 16px; justify-content: space-between; flex-wrap: wrap; }
-.brand { display: flex; align-items: center; gap: 14px; }
+.wrap { width: min(100% - 40px, 980px); margin-inline: auto; }
+.hero { padding: 56px 0 34px; border-bottom: 1px solid var(--hairline); }
+.hero-inner { display: flex; align-items: center; gap: 18px; }
 .brand-mark {
-  display: grid; place-items: center; width: 48px; height: 48px; border-radius: 13px; flex: none;
-  font-weight: 800; font-size: 22px; background: linear-gradient(135deg, #7a5cff, #a85cf2);
-  box-shadow: 0 8px 26px rgba(128,96,251,0.4);
+  display: grid; place-items: center; width: 64px; height: 64px; border-radius: 18px; flex: none;
+  font-weight: 800; font-size: 30px; background: linear-gradient(135deg, #7a5cff, #a85cf2);
+  box-shadow: 0 12px 36px rgba(128,96,251,0.42);
 }
-.eyebrow { margin: 0 0 4px; font-family: ui-monospace, Menlo, monospace; font-size: 10.5px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; color: var(--steel); }
-h1 { margin: 0; font-size: clamp(26px, 4vw, 34px); font-weight: 800; letter-spacing: -0.02em; line-height: 1.1; }
-.tagline { margin: 6px 0 0; color: var(--steel); }
+.hero-text { min-width: 0; }
+.eyebrow { margin: 0 0 6px; font-family: ui-monospace, Menlo, monospace; font-size: 10.5px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; color: var(--steel); }
+h1 { margin: 0; font-size: clamp(30px, 5vw, 46px); font-weight: 800; letter-spacing: -0.03em; line-height: 1.05; }
+.tagline { margin: 10px 0 0; color: var(--silver); font-size: clamp(16px, 2vw, 18px); max-width: 620px; }
+.hero-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 .pill { display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--hairline); background: rgba(27,27,34,0.6); font-family: ui-monospace, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--steel); white-space: nowrap; }
 .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--steel); }
 .pill-ok { color: var(--ok); border-color: rgba(116,226,166,0.35); }
-.pill-ok::before { background: var(--ok); }
-main { padding: 30px 0 44px; display: grid; gap: 34px; }
-.repo { display: grid; gap: 14px; }
-.repo-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.repo h2 { margin: 0; font-size: clamp(22px, 3vw, 28px); font-weight: 800; letter-spacing: -0.02em; }
-.repo-origin { margin: 3px 0 0; color: var(--steel); font-size: 13px; }
-.muted { color: var(--steel); margin: 0; font-size: 14.5px; }
+.pill-ok::before { background: var(--ok); box-shadow: 0 0 10px rgba(116,226,166,0.7); }
+.pill-warn { color: var(--warn); border-color: rgba(255,184,92,0.35); }
+.pill-warn::before { background: var(--warn); }
+main { padding: 34px 0 56px; display: grid; gap: 40px; }
+.repo { display: grid; gap: 16px; }
+.repo-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+.kicker { margin: 0 0 4px; font-family: ui-monospace, Menlo, monospace; font-size: 10.5px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; color: var(--accent); }
+.repo h2 { margin: 0; font-size: clamp(26px, 3.6vw, 36px); font-weight: 800; letter-spacing: -0.028em; line-height: 1.08; }
+.repo-desc { margin: 8px 0 0; color: var(--silver); font-size: 16px; max-width: 560px; }
+.note { color: var(--steel); margin: 0; font-size: 13.5px; }
 .chips { display: flex; flex-wrap: wrap; gap: 7px; }
-.chip { display: inline-flex; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--hairline); background: rgba(27,27,34,0.55); font-size: 12px; color: var(--silver); }
-.chip-key { font-family: ui-monospace, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--steel); }
-.panel { border: 1px solid var(--hairline); border-radius: var(--radius); background: rgba(27,27,34,0.55); padding: 18px 20px; display: grid; gap: 12px; }
-.panel h3 { margin: 0; font-size: 17px; font-weight: 800; display: flex; align-items: center; gap: 8px; }
-.count { font-family: ui-monospace, Menlo, monospace; font-size: 10.5px; font-weight: 700; color: var(--steel); border: 1px solid var(--hairline); border-radius: 999px; padding: 2px 8px; }
+.chip { display: inline-flex; gap: 6px; padding: 5px 11px; border-radius: 999px; border: 1px solid var(--hairline); background: rgba(27,27,34,0.55); font-size: 12px; color: var(--silver); }
+.chip-key { font-family: ui-monospace, Menlo, monospace; font-size: 9.5px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--steel); }
+.packages { display: grid; gap: 14px; }
+.package-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+.package {
+  border: 1px solid var(--hairline); border-radius: var(--radius); background: rgba(27,27,34,0.6);
+  padding: 18px 18px 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0;
+  transition: border-color 0.2s ease, transform 0.2s ease;
+}
+.package:hover { border-color: rgba(128,96,251,0.45); transform: translateY(-2px); }
+.pkg-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.pkg-title { margin: 0; font-size: 19px; font-weight: 800; letter-spacing: -0.01em; line-height: 1.25; overflow-wrap: anywhere; }
+.badge { flex: none; font-family: ui-monospace, Menlo, monospace; font-size: 10.5px; font-weight: 700; padding: 3px 9px; border-radius: 999px; border: 1px solid rgba(128,96,251,0.4); background: rgba(128,96,251,0.16); color: #c3b2ff; white-space: nowrap; }
+.pkg-synopsis { margin: 0; color: var(--silver); font-size: 14.5px; overflow-wrap: anywhere; }
+.pkg-sub { margin: 0; color: var(--steel); font-size: 12px; font-family: ui-monospace, Menlo, monospace; overflow-wrap: anywhere; }
+.pkg-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: auto; padding-top: 4px; }
+.button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 38px; padding: 0 14px; border-radius: 12px; text-decoration: none; font-size: 13px; font-weight: 700; color: var(--silver); border: 1px solid var(--hairline); background: rgba(27,27,34,0.75); transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease; }
+.button:hover { color: var(--white); border-color: var(--hairline-strong); text-decoration: none; }
+.button:active { transform: scale(0.98); }
+.button-accent { background: linear-gradient(135deg, #7a5cff, #a85cf2); border-color: rgba(255,255,255,0.2); color: var(--white); box-shadow: 0 8px 24px rgba(128,96,251,0.32); }
+.button-accent:hover { background: linear-gradient(135deg, #8a6eff, #b46df8); color: var(--white); border-color: rgba(255,255,255,0.3); }
+.button-large { min-height: 48px; padding: 0 22px; border-radius: 14px; font-size: 14.5px; }
+.link { color: var(--steel); font-size: 12.5px; font-weight: 600; margin-left: 4px; }
+.tech { margin-top: 4px; border-top: 1px solid var(--hairline); padding-top: 10px; }
+summary { cursor: pointer; color: var(--steel); font-size: 12.5px; font-weight: 600; list-style: none; display: flex; align-items: center; gap: 7px; }
+summary::-webkit-details-marker { display: none; }
+summary::after { content: "+"; font-family: ui-monospace, Menlo, monospace; font-weight: 700; color: var(--steel); }
+details[open] > summary::after { content: "−"; }
+summary:hover { color: var(--white); }
+.tech dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 12px; margin: 12px 0 0; font-size: 12.5px; }
+.tech dt { color: var(--steel); font-family: ui-monospace, Menlo, monospace; font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; padding-top: 2px; }
+.tech dd { margin: 0; color: var(--silver); overflow-wrap: anywhere; }
+.tech dd code { font-size: 11.5px; color: var(--white); }
 pre { margin: 0; padding: 14px 16px; border-radius: 12px; border: 1px solid var(--hairline); background: rgba(0,0,0,0.55); overflow-x: auto; font-size: 12.5px; line-height: 1.65; color: var(--white); }
-code { font-size: 0.92em; }
-.packages { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-.package { border: 1px solid var(--hairline); border-radius: 14px; background: rgba(13,13,19,0.6); padding: 14px 16px; display: grid; gap: 7px; }
-.pkg-line { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
-.pkg-title { font-weight: 800; font-size: 16px; }
-.pkg-id { color: var(--steel); font-size: 11.5px; }
-.pkg-synopsis { margin: 0; color: var(--silver); font-size: 14.5px; }
-.pkg-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--steel); font-size: 12px; }
-.pkg-deps { margin: 0; color: var(--steel); font-size: 12px; }
-.pkg-actions { margin: 2px 0 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.pkg-path { color: var(--steel); font-size: 11px; word-break: break-all; }
-.button { display: inline-flex; align-items: center; min-height: 34px; padding: 0 14px; border-radius: 10px; text-decoration: none; font-size: 12.5px; font-weight: 700; color: var(--white); border: 1px solid var(--hairline-strong, rgba(255,255,255,0.22)); background: rgba(27,27,34,0.8); }
-.button:hover { color: var(--white); border-color: var(--accent); text-decoration: none; }
-details { border-top: 1px solid var(--hairline); padding-top: 8px; }
-summary { cursor: pointer; color: var(--silver); font-size: 12.5px; font-weight: 600; }
-pre.desc { margin-top: 8px; white-space: pre-wrap; }
-.site-footer { border-top: 1px solid var(--hairline); padding: 22px 0 34px; color: var(--steel); font-size: 12.5px; }
+pre.desc { margin-top: 10px; white-space: pre-wrap; color: var(--silver); font-size: 12px; }
+.tech-panel { border: 1px solid var(--hairline); border-radius: var(--radius); background: rgba(27,27,34,0.4); padding: 15px 18px; }
+.tech-panel > summary { font-size: 13px; }
+.tech-body { display: grid; gap: 12px; margin-top: 12px; }
+.meta-links { margin: 0; font-size: 12.5px; color: var(--steel); }
+.empty { border: 1px dashed var(--hairline-strong); border-radius: var(--radius); padding: 30px 22px; text-align: center; display: grid; gap: 6px; }
+.empty-title { margin: 0; font-size: 19px; font-weight: 800; }
+.site-footer { border-top: 1px solid var(--hairline); padding: 24px 0 38px; color: var(--steel); font-size: 12.5px; }
 .footer-inner p { margin: 0; }
-@media (max-width: 640px) { .panel { padding: 15px 14px; } .wrap { width: min(100% - 28px, 960px); } }
+@media (max-width: 640px) {
+  .wrap { width: min(100% - 28px, 980px); }
+  .hero { padding-top: 36px; }
+  .brand-mark { width: 50px; height: 50px; border-radius: 14px; font-size: 24px; }
+  .hero-inner { align-items: flex-start; gap: 13px; }
+  .package-grid { grid-template-columns: 1fr; }
+  .repo-head .button-large { width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { transition-duration: 0.001ms !important; }
+}
 "#;
 
 #[cfg(test)]
@@ -482,6 +659,69 @@ mod tests {
         assert_eq!(html_escape("line\nbreak\ttab"), "line\nbreak\ttab");
         // Control characters cannot smuggle markup or break documents.
         assert_eq!(html_escape("a\u{0000}b\u{001b}c"), "a\u{FFFD}b\u{FFFD}c");
+    }
+
+    #[test]
+    fn query_encoding_is_percent_rfc3986() {
+        assert_eq!(
+            query_encode("https://repo.sydia.dev/main"),
+            "https%3A%2F%2Frepo.sydia.dev%2Fmain"
+        );
+        assert_eq!(query_encode("Sydia Official"), "Sydia%20Official");
+        assert_eq!(query_encode("a&b=c+d"), "a%26b%3Dc%2Bd");
+        assert_eq!(query_encode("main,testing.-_~"), "main%2Ctesting.-_~");
+    }
+
+    #[test]
+    fn source_deep_link_encodes_every_parameter() {
+        let repo = RepoConfig {
+            name: "main".into(),
+            origin: "Sydia".into(),
+            label: "Sydia Official".into(),
+            description: "d".into(),
+            suites: vec!["stable".into()],
+            components: vec!["main".into(), "testing".into()],
+            architectures: vec!["iphoneos-arm64".into()],
+        };
+        let href = sydia_source_href("https://repo.sydia.dev/main", &repo);
+        assert_eq!(
+            href,
+            "sydia://source?url=https%3A%2F%2Frepo.sydia.dev%2Fmain&suite=stable&components=main%2Ctesting&label=Sydia%20Official"
+        );
+        // No raw spaces, quotes or angle brackets can reach the attribute.
+        assert!(!href.contains(' ') && !href.contains('"') && !href.contains('<'));
+    }
+
+    #[test]
+    fn maintainer_display_hides_email_addresses() {
+        assert_eq!(
+            display_maintainer("stev3fvcks <hello@sydia.dev>").as_deref(),
+            Some("stev3fvcks")
+        );
+        assert_eq!(
+            display_maintainer("Sydia Tests <tests@example.invalid>").as_deref(),
+            Some("Sydia Tests")
+        );
+        assert_eq!(display_maintainer("<only@example.invalid>"), None);
+        assert_eq!(display_maintainer("only@example.invalid"), None);
+        assert_eq!(display_maintainer("   "), None);
+        // No e-mail-like <> part: returned untouched (escaped later).
+        assert_eq!(
+            display_maintainer(r#""><img src=x onerror=alert(1)>"#).as_deref(),
+            Some(r#""><img src=x onerror=alert(1)>"#)
+        );
+        assert_eq!(
+            display_maintainer("Plain Name").as_deref(),
+            Some("Plain Name")
+        );
+    }
+
+    #[test]
+    fn sizes_are_human_readable() {
+        assert_eq!(format_size(980), "980 bytes");
+        assert_eq!(format_size(1024), "1 KB");
+        assert_eq!(format_size(625_000), "611 KB");
+        assert_eq!(format_size(2_400_000), "2.3 MB");
     }
 
     #[test]

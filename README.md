@@ -411,8 +411,21 @@ base_url = "https://repo.sydia.dev"
   keyring download command and `deb [signed-by=/etc/apt/keyrings/sydia.gpg]`
   lines and links `/{repo}/sydia-archive-keyring.gpg`; otherwise it shows
   `deb [trusted=yes]` lines with a warning that the repository is unsigned.
+- **Deep links into Sydia.** Each repository header links
+  `sydia://source?url=…&suite=…&components=…&label=…` (Sydia opens its own
+  confirmation sheet; nothing is added from the browser) and every package
+  card links `sydia://queue?install=<name>` (Install with Sydia) and
+  `sydia://package?name=<name>` (View in Sydia). Query values are RFC 3986
+  percent-encoded.
+- **No e-mail addresses on the page.** Maintainers are shown by display name
+  only (`Name <user@example.com>` → `Name`), so edge e-mail obfuscation
+  features have nothing to rewrite and the page stays clean under the
+  script-free CSP.
 - **Read-only.** The website never accepts input, never exposes the management
-  API, never lists directories and never reveals `.sydia/` metadata.
+  API, never lists directories and never reveals `.sydia/` metadata. Raw
+  metadata (dependencies, file paths, sizes, `Release`/`Packages` links) sits
+  behind collapsed "Technical details" / "Use this repository with APT"
+  panels.
 
 ## Reverse proxy and TLS
 

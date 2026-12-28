@@ -107,16 +107,29 @@ async fn website_serves_html_to_browsers_and_json_to_everyone_else() {
     assert_website_security_headers(&res);
     let html = res.text();
     assert!(html.starts_with("<!doctype html>"));
-    assert!(html.contains("<title>Sydia Repository · sydia-server</title>"));
+    assert!(html.contains("<title>Sydia Repository · repository</title>"));
     assert!(html.contains(r#"<link rel="stylesheet" href="/assets/website.css">"#));
     assert!(html.contains("Official Sydia repository"));
-    assert!(!html.contains(">signed repository<"));
-    assert!(html.contains(">unsigned repository<"));
+    assert!(!html.contains("pill-ok"));
+    assert!(html.contains("pill-warn"));
+    assert!(html.contains("Unsigned repository"));
     assert!(html.contains("https://repo.example.test/main/ stable main"));
     assert!(html.contains("deb [trusted=yes] https://repo.example.test/main/ stable main"));
     assert!(html.contains("demo"));
     assert!(html.contains("1.0-1"));
     assert!(html.contains(r#"href="/main/pool/main/d/demo/demo_1.0-1_iphoneos-arm64.deb""#));
+    // sydia:// deep links: add-repository (encoded params) and per package.
+    assert!(html.contains(
+        r#"href="sydia://source?url=https%3A%2F%2Frepo.example.test%2Fmain&amp;suite=stable&amp;components=main&amp;label=Sydia""#
+    ));
+    assert!(html.contains(r#"href="sydia://package?name=demo""#));
+    assert!(html.contains(r#"href="sydia://queue?install=demo""#));
+    assert!(html.contains("Add to Sydia"));
+    assert!(html.contains("Install with Sydia"));
+    assert!(html.contains("View in Sydia"));
+    // Maintainer e-mail addresses are never rendered.
+    assert!(!html.contains("tests@example.invalid"));
+    assert!(html.contains("<dt>Maintainer</dt><dd>Sydia Tests</dd>"));
     // No scripts, inline styles, forms, event handlers or absolute external links.
     let lower = html.to_ascii_lowercase();
     for forbidden in [
@@ -229,9 +242,11 @@ async fn website_handles_many_repositories_and_empty_repos_safely() {
     assert_eq!(res.status, 200);
     assert_website_security_headers(&res);
     let html = res.text();
-    assert!(html.contains("No packages have been published"));
+    assert!(html.contains("No packages yet"));
     assert!(html.contains("website.base_url"));
     assert!(html.contains("deb [trusted=yes] /main/ stable main"));
+    // Without a public base URL no absolute sydia://source link can be built.
+    assert!(!html.contains("sydia://source"));
 }
 
 #[test]
