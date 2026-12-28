@@ -6,13 +6,14 @@ use crate::apt;
 use crate::error::ApiError;
 use crate::security::{sanitize_for_log, SECURITY_HEADERS};
 use crate::state::AppState;
+use crate::store_api;
 use crate::website;
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderName};
 use axum::http::HeaderValue;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::Router;
 use std::time::Instant;
 
@@ -37,9 +38,52 @@ pub fn build_router(state: AppState) -> Router {
             get(api::get_package).delete(api::delete_package),
         )
         .route("/repos/{repo}/rebuild", post(api::rebuild_repo))
+        // Commerce (paid packages) administration.
+        .route(
+            "/repos/{repo}/store/products",
+            get(store_api::list_products_admin),
+        )
+        .route(
+            "/repos/{repo}/store/products/{name}",
+            put(store_api::set_product).delete(store_api::delete_product),
+        )
+        .route(
+            "/repos/{repo}/store/orders",
+            get(store_api::list_orders_admin),
+        )
+        // Push notifications to devices subscribed to the repo.
+        .route(
+            "/repos/{repo}/push/notifications",
+            post(store_api::admin_send_push),
+        )
         // `route_layer` only wraps matched routes, so unknown /api/v1 paths
         // still answer with a JSON 404 instead of a 401.
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
+        .fallback(apt::api_not_found)
+        .method_not_allowed_fallback(apt::method_not_allowed);
+
+    // Public store & push API. Account/device endpoints authenticate with
+    // their own bearer tokens inside the handlers; everything else is open.
+    let store_router = Router::new()
+        .route("/meta", get(store_api::store_meta))
+        .route("/repos/{repo}/products", get(store_api::public_products))
+        .route("/accounts", post(store_api::create_account))
+        .route("/me/entitlements", get(store_api::my_entitlements))
+        .route("/orders", post(store_api::create_order))
+        .route("/orders/{id}", get(store_api::get_order))
+        .route("/orders/{id}/simulate-pay", post(store_api::simulate_pay))
+        .route("/webhooks/payments", post(store_api::payment_webhook))
+        .route(
+            "/download/{repo}/{name}/{version}/{architecture}",
+            get(store_api::download_paid),
+        )
+        .route(
+            "/push/devices",
+            post(store_api::push_register).delete(store_api::push_unregister),
+        )
+        .route("/push/devices/topics", put(store_api::push_set_topics))
+        .route("/push/messages", get(store_api::push_poll))
+        .route("/plugins/{name}/push", post(store_api::plugin_push))
         .fallback(apt::api_not_found)
         .method_not_allowed_fallback(apt::method_not_allowed);
 
@@ -55,6 +99,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sydia-archive-keyring.gpg", get(apt::serve_root_keyring))
         .route("/{repo}/{*path}", get(apt::serve_apt))
         .nest("/api/v1", api_router)
+        .nest("/store/v1", store_router)
         .fallback(apt::root_not_found)
         .method_not_allowed_fallback(apt::method_not_allowed)
         .layer(middleware::from_fn(log_requests))
@@ -64,7 +109,7 @@ pub fn build_router(state: AppState) -> Router {
 
 /// Extract a bearer token from an `Authorization` header value. The scheme is
 /// matched case-insensitively; the token must be non-empty and whitespace-free.
-fn parse_bearer_token(header_value: &str) -> Option<&str> {
+pub(crate) fn parse_bearer_token(header_value: &str) -> Option<&str> {
     let (scheme, token) = header_value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
         return None;

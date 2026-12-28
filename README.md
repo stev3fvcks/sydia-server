@@ -31,6 +31,17 @@ server component.
   set, every rebuild writes `InRelease`, `Release.gpg` and
   `/{repo}/sydia-archive-keyring.gpg` atomically — verified end to end with a
   real `gpg` in `tests/signing.rs`.
+- **Paid packages with server-side anti-theft.** `[commerce]` enables the
+  store: server-side prices, anonymous accounts, orders, HMAC-signed payment
+  webhooks, entitlements, Ed25519-signed receipts and entitlement-gated
+  downloads. Paid archives are removed from the public indexes and pool routes.
+- **In-house push service.** Devices register and long-poll
+  `/store/v1/push/...` (no APNs); operators send notifications with the admin
+  API, and plugin backends send for their own allow-listed topics.
+- **Plugins.** `[[plugins]]` delivers HMAC-signed webhooks (`order.paid`,
+  `entitlement.granted`) to external backends and can expose an inbound push
+  API token for package-owner backends. See
+  [`docs/store-and-push.md`](docs/store-and-push.md).
 - **Built-in repository website.** `[website] enabled = true` serves a dark,
   server-rendered catalogue of repositories and packages at `/` to web
   clients, with strict HTML escaping, a script-free CSP and a JSON index for
@@ -162,6 +173,8 @@ The config file is TOML. Unknown keys are rejected so typos fail at startup.
 | `root_repo` | unset | Name of one configured repository that is **also** served at the URL root (`/dists/…`, `/pool/…`, `/sydia-archive-keyring.gpg`), so clients use `https://host/` with no `/{repo}/` segment. The `/{repo}/…` paths keep working. Must name a repository in `[[repos]]`. |
 | `[signing]` | unset | Optional index signing via `gpg` (below). |
 | `[website]` | disabled | Optional repository website at `/` for web clients (below). |
+| `[commerce]` | disabled | Paid packages, accounts, orders, receipts and push (`docs/store-and-push.md`). Keys: `enabled`, `currency`, `payment_webhook_secret` / `payment_webhook_secret_file`, `allow_simulated_payments`. |
+| `[[plugins]]` | none | Webhook / external-backend plugins: `name`, `repo`, optional `url` + `secret`, `events`, `push_token` + `topics`. See `docs/store-and-push.md`. |
 
 Each `[[repos]]` entry:
 
@@ -235,7 +248,28 @@ returns `400 invalid_path` — all as JSON.
 
 Only files are served — there are no directory listings. Requests for
 directories, hidden paths (`.sydia/...`), unknown files or anything outside the
-repository return JSON `400 invalid_path` or `404 not_found`.
+repository return JSON `400 invalid_path` or `404 not_found`. Paid packages are
+never listed in `Packages*` and their pool files answer `404` on the public
+routes.
+
+### Store & push API (`/store/v1`)
+
+Paid packages, accounts, orders, HMAC-authenticated payment webhooks, signed
+entitlement receipts, licensed downloads, the in-house push service and the
+plugin push API are documented in
+[`docs/store-and-push.md`](docs/store-and-push.md). In short:
+
+| Method | Path | Auth |
+| --- | --- | --- |
+| `GET` | `/store/v1/meta` | public |
+| `POST` | `/store/v1/accounts`, `POST /store/v1/orders`, `GET /store/v1/orders/{id}`, `GET /store/v1/me/entitlements`, `GET /store/v1/download/{repo}/{name}/{version}/{arch}` | account bearer token (or public for account creation) |
+| `POST` | `/store/v1/webhooks/payments` | `X-Sydia-Signature: sha256=<HMAC-SHA256>` |
+| `POST/PUT/DELETE/GET` | `/store/v1/push/devices`, `/store/v1/push/devices/topics`, `/store/v1/push/messages?after=&wait=` | push device bearer token (register is public) |
+| `POST` | `/store/v1/plugins/{name}/push` | plugin `push_token` |
+
+Admin endpoints (admin bearer token): `PUT|DELETE /api/v1/repos/{repo}/store/products/{name}`,
+`GET /api/v1/repos/{repo}/store/products`, `GET /api/v1/repos/{repo}/store/orders`,
+`POST /api/v1/repos/{repo}/push/notifications`.
 
 ### Management API (`/api/v1`)
 

@@ -510,8 +510,16 @@ impl RepoRuntime {
         fs::create_dir_all(&staging)
             .map_err(|e| RebuildError::Io(io_err("create staging directory", e)))?;
 
+        // Paid packages are never listed in the public Packages indexes; they
+        // are delivered only through the authenticated store download endpoint.
+        let paid = crate::commerce::read_paid_names(&self.root);
+        let visible: Vec<PackageMeta> = packages
+            .iter()
+            .filter(|p| !paid.contains(&p.name))
+            .cloned()
+            .collect();
         let indexes =
-            match generate_indexes(&staging, &self.config, packages, self.signing.as_ref(), now) {
+            match generate_indexes(&staging, &self.config, &visible, self.signing.as_ref(), now) {
                 Ok(list) => list,
                 Err(e) => {
                     let _ = fs::remove_dir_all(&staging);
@@ -671,6 +679,8 @@ mod tests {
             signing,
             website: WebsiteConfig::default(),
             root_repo: None,
+            commerce: Default::default(),
+            plugins: Vec::new(),
         }
     }
 

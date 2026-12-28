@@ -165,6 +165,37 @@ before any filesystem access.
 - A failed publish or delete rolls back the stored archive and metadata (or
   restores the removed files) so disk state keeps matching the served indexes.
 
+### Commerce, push and plugins
+
+- **Paid packages are server-priced and server-delivered.** Prices live only in
+  the commerce state (admin API); `.deb` control fields cannot set them. Paid
+  package names are written to `<repo>/.sydia/paid.json`; index generation
+  excludes them and the public pool routes return `404` for their archives.
+  The only delivery path is the authenticated `/store/v1/download/...`
+  endpoint, which requires an account token with a matching entitlement.
+- **Accounts and devices use bearer tokens stored as SHA-256 digests** and
+  compared in constant time; tokens are returned once and never logged.
+- **Payment webhooks are HMAC-SHA256 authenticated** over the raw body with
+  constant-time comparison, require the exact order amount, and are idempotent.
+  Without a configured webhook secret commerce refuses to enable unless the
+  explicit development-only `allow_simulated_payments` flag is set (that flag
+  exposes `/orders/{id}/simulate-pay`; never use it on a public server).
+- **Receipts are Ed25519-signed** (key in `<data_dir>/.sydia/commerce/receipt.key`,
+  mode 0600, generated on first start). Private state files are written 0600
+  under a 0700 directory via temp-file + rename.
+- **Push content is validated** (lengths, control characters, JSON-object data ≤
+  4 KiB); messages are capped at the newest 500. Push delivery is pull-based
+  over HTTPS, so there is no inbound connection to devices.
+- **Plugins are operator-configured.** Outbound webhook URLs must be HTTPS
+  (plain HTTP only for loopback), redirects are not followed, secrets are
+  required, retries are bounded and failures never fail the commerce request.
+  Inbound plugin push tokens are compared in constant time and limited to the
+  plugin's configured topic allow-list (`*` or `prefix.*`).
+- Known limit: account tokens are bearer secrets; anyone holding a token can
+  download the account's purchased packages. The SDK stores them in the
+  Keychain; server-side device limits/revocation lists are future work (orders
+  can already be audited via `GET /api/v1/repos/{repo}/store/orders`).
+
 ### Transport and deployment assumptions
 
 - The server speaks plain HTTP. **TLS is expected to be terminated by a reverse

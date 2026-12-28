@@ -37,3 +37,22 @@ enabled = false
 title = "Sydia Repository"
 # description = "Official Sydia repository"
 # base_url = "https://repo.example.com"   # public origin used in copyable instructions
+
+# ---------------------------------------------------------------------------
+# Paid packages + store (disabled by default). See docs/store-and-push.md.
+# ---------------------------------------------------------------------------
+[commerce]
+enabled = false
+currency = "USD"
+# payment_webhook_secret = "at-least-32-chars-hmac-secret"   # or payment_webhook_secret_file
+# allow_simulated_payments = true   # LOCAL DEVELOPMENT ONLY — never on a public server
+
+# Webhook / external-backend plugins (push backends, purchase fulfilment).
+# [[plugins]]
+# name = "welcome-push"
+# repo = "main"
+# url = "https://backend.example/hooks/sydia"   # optional outbound webhook endpoint
+# secret = "at-least-16-chars-hmac-secret"      # required with url
+# events = ["order.paid", "entitlement.granted"]
+# push_token = "at-least-24-char-plugin-push-token"   # optional inbound push API
+# topics = ["dev.sydia.welcome", "alerts.*"]

@@ -6,6 +6,42 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
+### Added
+
+- **Paid packages / store** (`[commerce]`, opt-in): server-side product pricing
+  (`PUT/DELETE /api/v1/repos/{repo}/store/products/{name}`, admin product and
+  order listing), anonymous accounts (`POST /store/v1/accounts`), orders,
+  HMAC-SHA256 payment webhooks (`POST /store/v1/webhooks/payments`, exact
+  amount check, idempotent), entitlements with Ed25519-signed receipts
+  (`GET /store/v1/me/entitlements`, public key in `/store/v1/meta`), and
+  entitlement-gated downloads (`GET /store/v1/download/...`). Development-only
+  `simulate-pay` behind `allow_simulated_payments`.
+- **Anti-theft**: paid package names are excluded from all public `Packages*`
+  indexes and their pool files return 404 on the public routes; unpricing
+  restores them. Paid packages show a price badge on the website and hide
+  install/download links and pool paths.
+- **In-house push service** (no APNs): device registration with tokens and
+  topic subscriptions, topic updates, unregister, poll/long-poll message
+  retrieval (`GET /store/v1/push/messages?after=&wait=`), admin broadcast and
+  targeted push (`POST /api/v1/repos/{repo}/push/notifications`), validated
+  content and a 500-message ring buffer.
+- **Plugins** (`[[plugins]]`): HMAC-signed webhooks (`order.paid`,
+  `entitlement.granted`) with bounded retries and no redirects, plus an inbound
+  plugin push API (`POST /store/v1/plugins/{name}/push`) with constant-time
+  tokens and per-plugin topic allow-lists (`*`, `prefix.*`).
+- `docs/store-and-push.md` with the full API, anti-theft model, payment adapter
+  and plugin/webhook reference; `tests/commerce.rs` end-to-end coverage.
+
+### Changed
+
+- `sydia-server` config adds `[commerce]` and `[[plugins]]` (unknown keys still
+  rejected; secrets validated at startup; commerce refuses to enable without a
+  webhook secret or the explicit simulated-payments flag).
+- New dependencies: `ed25519-dalek`, `rand_core`, `base64`, `reqwest`
+  (rustls-tls, no OpenSSL), axum `query` feature; chrono `serde` feature.
+
 ## [0.2.1] - 2026-12-29
 
 ### Added

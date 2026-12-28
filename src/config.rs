@@ -13,6 +13,10 @@ pub const MAX_UPLOAD_BYTES_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
 pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// Default title of the optional repository website at `/`.
 pub const DEFAULT_WEBSITE_TITLE: &str = "Sydia Repository";
+/// Default currency for paid packages (ISO 4217, uppercase).
+pub const DEFAULT_CURRENCY: &str = "USD";
+/// Event names a plugin webhook can subscribe to.
+pub const PLUGIN_EVENTS: [&str; 2] = ["order.paid", "entitlement.granted"];
 
 const MAX_RELEASE_TEXT_LEN: usize = 200;
 const MAX_LIST_ITEMS: usize = 64;
@@ -81,6 +85,178 @@ fn validate_release_text(what: &str, value: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn validate_commerce(commerce: &CommerceConfig) -> Result<(), ConfigError> {
+    let c = &commerce.currency;
+    if c.len() != 3 || !c.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(err(
+            "commerce.currency must be a 3-letter uppercase ISO 4217 code",
+        ));
+    }
+    if let Some(secret) = &commerce.payment_webhook_secret {
+        validate_secret("commerce.payment_webhook_secret", secret, 32)?;
+    }
+    if let Some(file) = &commerce.payment_webhook_secret_file {
+        let s = file
+            .to_str()
+            .ok_or_else(|| err("commerce.payment_webhook_secret_file must be valid UTF-8"))?;
+        if s.is_empty() || s.contains('\0') {
+            return Err(err(
+                "commerce.payment_webhook_secret_file must be a non-empty path",
+            ));
+        }
+    }
+    if commerce.enabled
+        && commerce.payment_webhook_secret.is_none()
+        && commerce.payment_webhook_secret_file.is_none()
+        && !commerce.allow_simulated_payments
+    {
+        return Err(err(
+            "commerce.enabled requires payment_webhook_secret or payment_webhook_secret_file (or allow_simulated_payments = true for local development only)",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_secret(what: &str, value: &str, min_len: usize) -> Result<(), ConfigError> {
+    if value.len() < min_len {
+        return Err(err(format!("{what} must be at least {min_len} characters")));
+    }
+    if value.len() > 4096 {
+        return Err(err(format!("{what} must be at most 4096 characters")));
+    }
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(err(format!(
+            "{what} must not contain whitespace or control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Push topic: `*` (everything), or `[A-Za-z0-9][A-Za-z0-9._-]*` up to 128 chars,
+/// or a prefix ending in `.*`.
+pub fn is_valid_topic(topic: &str) -> bool {
+    if topic == "*" {
+        return true;
+    }
+    let core = topic.strip_suffix(".*").unwrap_or(topic);
+    let b = core.as_bytes();
+    !b.is_empty()
+        && core.len() <= 128
+        && b[0].is_ascii_alphanumeric()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+fn validate_plugins(
+    plugins: &[PluginConfig],
+    repo_names: &HashSet<&str>,
+) -> Result<(), ConfigError> {
+    let mut names = HashSet::new();
+    for plugin in plugins {
+        if !is_valid_repo_name(&plugin.name) {
+            return Err(err(format!(
+                "invalid plugin name '{}': must match ^[a-z0-9][a-z0-9-]{{0,31}}$",
+                plugin.name
+            )));
+        }
+        if !names.insert(plugin.name.as_str()) {
+            return Err(err(format!("duplicate plugin name '{}'", plugin.name)));
+        }
+        if !repo_names.contains(plugin.repo.as_str()) {
+            return Err(err(format!(
+                "plugin '{}' references unknown repo '{}'",
+                plugin.name, plugin.repo
+            )));
+        }
+        if let Some(url) = &plugin.url {
+            if url.is_empty()
+                || url.len() > 300
+                || url.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(err(format!(
+                    "plugin '{}': url must be a single valid URL (max 300 chars)",
+                    plugin.name
+                )));
+            }
+            let (rest, http) = if let Some(r) = url.strip_prefix("https://") {
+                (r, false)
+            } else if let Some(r) = url.strip_prefix("http://") {
+                (r, true)
+            } else {
+                return Err(err(format!(
+                    "plugin '{}': url must start with https:// (http:// only on loopback)",
+                    plugin.name
+                )));
+            };
+            let authority = rest.split('/').next().unwrap_or("");
+            if authority.is_empty() || authority.contains('@') {
+                return Err(err(format!(
+                    "plugin '{}': url must have a host and no userinfo",
+                    plugin.name
+                )));
+            }
+            if http {
+                let host = authority
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !(host == "localhost" || host == "127.0.0.1" || host == "[::1]") {
+                    return Err(err(format!(
+                        "plugin '{}': http:// is allowed only for loopback hosts",
+                        plugin.name
+                    )));
+                }
+            }
+            match &plugin.secret {
+                Some(secret) => {
+                    validate_secret(&format!("plugin '{}': secret", plugin.name), secret, 16)?
+                }
+                None => {
+                    return Err(err(format!(
+                        "plugin '{}': secret is required when url is configured",
+                        plugin.name
+                    )))
+                }
+            }
+        } else if plugin.secret.is_some() {
+            return Err(err(format!(
+                "plugin '{}': secret requires url",
+                plugin.name
+            )));
+        }
+        for event in &plugin.events {
+            if !PLUGIN_EVENTS.contains(&event.as_str()) {
+                return Err(err(format!(
+                    "plugin '{}': unknown event '{}' (allowed: {})",
+                    plugin.name,
+                    event,
+                    PLUGIN_EVENTS.join(", ")
+                )));
+            }
+        }
+        if let Some(token) = &plugin.push_token {
+            validate_secret(&format!("plugin '{}': push_token", plugin.name), token, 24)?;
+            if plugin.topics.is_empty() {
+                return Err(err(format!(
+                    "plugin '{}': topics must list at least one allowed push topic when push_token is set",
+                    plugin.name
+                )));
+            }
+        }
+        for topic in &plugin.topics {
+            if !is_valid_topic(topic) {
+                return Err(err(format!(
+                    "plugin '{}': invalid push topic '{}'",
+                    plugin.name, topic
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RepoConfig {
     pub name: String,
@@ -122,6 +298,48 @@ impl Default for WebsiteConfig {
     }
 }
 
+/// Paid packages, accounts, orders, entitlements, signed receipts and the
+/// in-house push service. Disabled by default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommerceConfig {
+    pub enabled: bool,
+    /// ISO 4217 currency code used for new products (default `USD`).
+    pub currency: String,
+    /// HMAC-SHA256 secret for `POST /store/v1/webhooks/payments` (min 32 chars).
+    pub payment_webhook_secret: Option<String>,
+    /// File containing the payment webhook secret (alternative to the inline value).
+    pub payment_webhook_secret_file: Option<PathBuf>,
+    /// Local development only: exposes `POST /store/v1/orders/{id}/simulate-pay`.
+    /// Never enable this on a public server.
+    pub allow_simulated_payments: bool,
+}
+
+impl Default for CommerceConfig {
+    fn default() -> Self {
+        CommerceConfig {
+            enabled: false,
+            currency: DEFAULT_CURRENCY.to_string(),
+            payment_webhook_secret: None,
+            payment_webhook_secret_file: None,
+            allow_simulated_payments: false,
+        }
+    }
+}
+
+/// A webhook / external-backend plugin. The server POSTs HMAC-signed events to
+/// `url`; an optional `push_token` lets the plugin send push notifications
+/// through `POST /store/v1/plugins/{name}/push` for the allowed `topics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PluginConfig {
+    pub name: String,
+    pub repo: String,
+    pub url: Option<String>,
+    pub secret: Option<String>,
+    pub events: Vec<String>,
+    pub push_token: Option<String>,
+    pub topics: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Config {
     pub listen: String,
@@ -131,6 +349,8 @@ pub struct Config {
     pub repos: Vec<RepoConfig>,
     pub signing: Option<SigningConfig>,
     pub website: WebsiteConfig,
+    pub commerce: CommerceConfig,
+    pub plugins: Vec<PluginConfig>,
     /// Optional name of one configured repository that is additionally served
     /// at the URL root: `/dists/...`, `/pool/...`, `/InRelease`, `/sydia-archive-keyring.gpg`.
     /// The official repository uses `root_repo = "main"` so clients can use
@@ -156,6 +376,42 @@ struct ConfigFile {
     website: Option<WebsiteConfigFile>,
     #[serde(default)]
     root_repo: Option<String>,
+    #[serde(default)]
+    commerce: Option<CommerceConfigFile>,
+    #[serde(default)]
+    plugins: Vec<PluginConfigFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommerceConfigFile {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    currency: Option<String>,
+    #[serde(default)]
+    payment_webhook_secret: Option<String>,
+    #[serde(default)]
+    payment_webhook_secret_file: Option<PathBuf>,
+    #[serde(default)]
+    allow_simulated_payments: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginConfigFile {
+    name: String,
+    repo: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    events: Option<Vec<String>>,
+    #[serde(default)]
+    push_token: Option<String>,
+    #[serde(default)]
+    topics: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,6 +524,32 @@ impl Config {
             },
             None => WebsiteConfig::default(),
         };
+        let commerce = match file.commerce {
+            Some(c) => CommerceConfig {
+                enabled: c.enabled,
+                currency: c.currency.unwrap_or_else(|| DEFAULT_CURRENCY.to_string()),
+                payment_webhook_secret: c.payment_webhook_secret,
+                payment_webhook_secret_file: c.payment_webhook_secret_file,
+                allow_simulated_payments: c.allow_simulated_payments,
+            },
+            None => CommerceConfig::default(),
+        };
+        let plugins = file
+            .plugins
+            .into_iter()
+            .map(|p| PluginConfig {
+                name: p.name,
+                repo: p.repo,
+                url: p.url,
+                secret: p.secret,
+                events: match p.events {
+                    Some(events) if !events.is_empty() => events,
+                    _ => PLUGIN_EVENTS.iter().map(|s| s.to_string()).collect(),
+                },
+                push_token: p.push_token,
+                topics: p.topics.unwrap_or_default(),
+            })
+            .collect();
         let config = Config {
             listen: file.listen,
             data_dir: file.data_dir,
@@ -277,6 +559,8 @@ impl Config {
             signing,
             website,
             root_repo: file.root_repo,
+            commerce,
+            plugins,
         };
         config.validate()?;
         Ok(config)
@@ -351,6 +635,8 @@ impl Config {
         }
 
         validate_website(&self.website)?;
+        validate_commerce(&self.commerce)?;
+        validate_plugins(&self.plugins, &names)?;
 
         if let Some(root) = &self.root_repo {
             if !is_valid_repo_name(root) {

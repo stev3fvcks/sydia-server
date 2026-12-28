@@ -32,6 +32,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 /// Content-Security-Policy for the website HTML document. Replaces the
@@ -181,10 +182,24 @@ pub async fn root(State(state): State<AppState>, headers: HeaderMap) -> Response
             .iter()
             .map(|repo| (repo.config(), repo.list_packages()))
             .collect();
+        let commerce = state.commerce();
+        let mut prices: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+        for (repo, _) in &repos {
+            let map: BTreeMap<String, u64> = commerce
+                .list_products(&repo.name)
+                .into_iter()
+                .map(|p| (p.name, p.price_cents))
+                .collect();
+            if !map.is_empty() {
+                prices.insert(repo.name.clone(), map);
+            }
+        }
         return html_response(render_page(
             &config.website,
             signed,
             config.root_repo.as_deref(),
+            commerce.currency(),
+            &prices,
             &repos,
         ));
     }
@@ -285,10 +300,16 @@ pub async fn package_page(
     };
 
     if accepts_html(&headers) {
+        let price = state
+            .commerce()
+            .product(&repo.name, &name)
+            .map(|p| p.price_cents);
         html_response(render_package_page(
             &config.website,
             config.signing.is_some(),
             root_repo,
+            state.commerce().currency(),
+            price,
             repo,
             &versions,
         ))
@@ -371,6 +392,17 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Human-friendly price: `$2.99` for USD, `2.99 EUR` otherwise.
+fn format_price(cents: u64, currency: &str) -> String {
+    let whole = cents / 100;
+    let frac = cents % 100;
+    if currency == "USD" {
+        format!("${whole}.{frac:02}")
+    } else {
+        format!("{whole}.{frac:02} {currency}")
+    }
+}
+
 fn render_chips(out: &mut String, chips: &[(&str, String)]) {
     for (key, value) in chips {
         let _ = write!(
@@ -416,7 +448,7 @@ fn sydia_install_href(name: &str) -> String {
 
 /// Collapsible technical details for one package record (never contains
 /// e-mail addresses; all values are escaped).
-fn render_tech_details(out: &mut String, meta: &PackageMeta) {
+fn render_tech_details(out: &mut String, meta: &PackageMeta, show_file: bool) {
     let summary = meta.summary();
     let _ = write!(
         out,
@@ -444,11 +476,14 @@ fn render_tech_details(out: &mut String, meta: &PackageMeta) {
             html_escape(&summary.depends)
         );
     }
-    let _ = write!(
-        out,
-        "<dt>File</dt><dd><code>{}</code></dd></dl>",
-        html_escape(&meta.filename)
-    );
+    if show_file {
+        let _ = write!(
+            out,
+            "<dt>File</dt><dd><code>{}</code></dd>",
+            html_escape(&meta.filename)
+        );
+    }
+    out.push_str("</dl>");
     if let Some(long) = package_long_description(meta) {
         let _ = write!(out, r#"<pre class="desc">{}</pre>"#, html_escape(&long));
     }
@@ -457,34 +492,53 @@ fn render_tech_details(out: &mut String, meta: &PackageMeta) {
 
 /// One card on the repository home page: the latest version of a package,
 /// linking to its dedicated page with the full version history.
-fn render_package_card(out: &mut String, meta: &PackageMeta, version_count: usize) {
+fn render_package_card(
+    out: &mut String,
+    meta: &PackageMeta,
+    version_count: usize,
+    price: Option<u64>,
+    currency: &str,
+) {
     let summary = meta.summary();
     let title = package_title(meta);
     let page_href = html_escape(&package_page_href(&meta.name));
-    let install_href = html_escape(&sydia_install_href(&meta.name));
     let versions_note = if version_count > 1 {
         format!(" · {version_count} versions")
     } else {
         String::new()
     };
+    let price_badge = match price {
+        Some(cents) => format!(
+            r#"<span class="badge badge-price">{}</span>"#,
+            html_escape(&format_price(cents, currency))
+        ),
+        None => String::new(),
+    };
+    let actions = match price {
+        Some(_) => format!(r#"<a class="button" href="{page_href}">Details &amp; versions</a>"#),
+        None => format!(
+            r#"<a class="button button-accent" href="{}">Install with Sydia</a><a class="button" href="{page_href}">Details &amp; versions</a>"#,
+            html_escape(&sydia_install_href(&meta.name))
+        ),
+    };
     let _ = write!(
         out,
         r#"<li class="package">
-<div class="pkg-head"><h3 class="pkg-title"><a href="{}">{}</a></h3><span class="badge">v{}</span></div>
+<div class="pkg-head"><h3 class="pkg-title"><a href="{}">{}</a></h3><span class="badge">v{}</span>{}</div>
 <p class="pkg-synopsis">{}</p>
 <p class="pkg-sub">{} · {}{}</p>
-<div class="pkg-actions"><a class="button button-accent" href="{}">Install with Sydia</a><a class="button" href="{}">Details &amp; versions</a></div>
+<div class="pkg-actions">{}</div>
 </li>
 "#,
         page_href,
         html_escape(&title),
         html_escape(&meta.version),
+        price_badge,
         html_escape(&summary.description),
         html_escape(&summary.section),
         html_escape(&format_size(meta.size)),
         html_escape(&versions_note),
-        install_href,
-        page_href,
+        actions,
     );
 }
 
@@ -521,6 +575,8 @@ pub fn render_package_page(
     website: &WebsiteConfig,
     signed: bool,
     root_repo: Option<&str>,
+    currency: &str,
+    price: Option<u64>,
     repo: &RepoConfig,
     versions: &[&PackageMeta],
 ) -> String {
@@ -529,6 +585,15 @@ pub fn render_package_page(
     let title = package_title(latest);
     let prefix = repo_path_prefix(root_repo, &repo.name);
     let repo_label = html_escape(&repo.label);
+    let paid = price.is_some();
+    let price_badge = price
+        .map(|cents| {
+            format!(
+                r#"<span class="badge badge-price">{}</span>"#,
+                html_escape(&format_price(cents, currency))
+            )
+        })
+        .unwrap_or_default();
 
     let mut out = String::with_capacity(4096);
     out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
@@ -549,8 +614,9 @@ pub fn render_package_page(
     );
     let _ = write!(
         out,
-        "<div class=\"hero-pills\"><span class=\"badge\">v{}</span><span class=\"chip\"><span class=\"chip-key\">arch</span>{}</span><span class=\"chip\"><span class=\"chip-key\">size</span>{}</span><span class=\"pill{}\">{}</span></div>",
+        "<div class=\"hero-pills\"><span class=\"badge\">v{}</span>{}<span class=\"chip\"><span class=\"chip-key\">arch</span>{}</span><span class=\"chip\"><span class=\"chip-key\">size</span>{}</span><span class=\"pill{}\">{}</span></div>",
         html_escape(&latest.version),
+        price_badge,
         html_escape(&latest.architecture),
         html_escape(&format_size(latest.size)),
         if signed { " pill-ok" } else { " pill-warn" },
@@ -570,18 +636,26 @@ pub fn render_package_page(
 
     // Featured latest version.
     out.push_str("<section class=\"panel pkg-detail\">");
-    let _ = write!(
-        out,
-        r#"<div class="pkg-actions"><a class="button button-accent button-large" href="{}">Install with Sydia</a><a class="button button-large" href="{}">View in Sydia</a><a class="link" href="{}/{}">Download .deb</a></div>"#,
-        html_escape(&sydia_install_href(&latest.name)),
-        html_escape(&sydia_package_href(&latest.name)),
-        html_escape(&prefix),
-        html_escape(&latest.filename)
-    );
+    if let Some(cents) = price {
+        let _ = write!(
+            out,
+            r#"<div class="pkg-actions"><span class="badge badge-price">{}</span><span class="muted">Paid package — buy it in Sydia to unlock the download.</span></div>"#,
+            html_escape(&format_price(cents, currency))
+        );
+    } else {
+        let _ = write!(
+            out,
+            r#"<div class="pkg-actions"><a class="button button-accent button-large" href="{}">Install with Sydia</a><a class="button button-large" href="{}">View in Sydia</a><a class="link" href="{}/{}">Download .deb</a></div>"#,
+            html_escape(&sydia_install_href(&latest.name)),
+            html_escape(&sydia_package_href(&latest.name)),
+            html_escape(&prefix),
+            html_escape(&latest.filename)
+        );
+    }
     if let Some(long) = package_long_description(latest) {
         let _ = write!(out, r#"<p class="long-desc">{}</p>"#, html_escape(&long));
     }
-    render_tech_details(&mut out, latest);
+    render_tech_details(&mut out, latest, !paid);
     out.push_str("</section>\n");
 
     // Version history (newest first).
@@ -615,21 +689,30 @@ pub fn render_package_page(
             html_escape(&summary.section),
             html_escape(&format!("{} {}", meta.name, meta.version)),
         );
-        if is_latest {
+        if !paid {
+            if is_latest {
+                let _ = write!(
+                    out,
+                    r#"<a class="button button-accent" href="{}">Install with Sydia</a><a class="button" href="{}">View in Sydia</a>"#,
+                    html_escape(&sydia_install_href(&meta.name)),
+                    html_escape(&sydia_package_href(&meta.name))
+                );
+            }
             let _ = write!(
                 out,
-                r#"<a class="button button-accent" href="{}">Install with Sydia</a><a class="button" href="{}">View in Sydia</a>"#,
-                html_escape(&sydia_install_href(&meta.name)),
+                r#"<a class="button" href="{}/{}">Download .deb</a>"#,
+                html_escape(&prefix),
+                html_escape(&meta.filename)
+            );
+        } else if is_latest {
+            let _ = write!(
+                out,
+                r#"<a class="button" href="{}">View in Sydia</a>"#,
                 html_escape(&sydia_package_href(&meta.name))
             );
         }
-        let _ = write!(
-            out,
-            r#"<a class="button" href="{}/{}">Download .deb</a></div>"#,
-            html_escape(&prefix),
-            html_escape(&meta.filename)
-        );
-        render_tech_details(&mut out, meta);
+        out.push_str("</div>");
+        render_tech_details(&mut out, meta, !paid);
         out.push_str("</li>");
     }
     out.push_str("</ul></section>\n");
@@ -642,11 +725,14 @@ pub fn render_package_page(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_repo(
     out: &mut String,
     website: &WebsiteConfig,
     root_repo: Option<&str>,
     signed: bool,
+    currency: &str,
+    prices: &BTreeMap<String, u64>,
     repo: &RepoConfig,
     packages: &[PackageMeta],
 ) {
@@ -705,7 +791,8 @@ fn render_repo(
         out.push_str("<ul class=\"package-grid\">");
         for meta in latest_packages(packages) {
             let version_count = versions_of(packages, &meta.name).len();
-            render_package_card(out, meta, version_count);
+            let price = prices.get(&meta.name).copied();
+            render_package_card(out, meta, version_count, price, currency);
         }
         out.push_str("</ul>");
     }
@@ -782,6 +869,8 @@ pub fn render_page(
     website: &WebsiteConfig,
     signed: bool,
     root_repo: Option<&str>,
+    currency: &str,
+    prices: &BTreeMap<String, BTreeMap<String, u64>>,
     repos: &[(&RepoConfig, Vec<PackageMeta>)],
 ) -> String {
     let total_packages: usize = repos.iter().map(|(_, packages)| packages.len()).sum();
@@ -827,8 +916,19 @@ pub fn render_page(
             "<div class=\"empty\"><p class=\"empty-title\">No repositories yet</p><p class=\"note\">No repositories are configured on this server.</p></div>\n",
         );
     }
+    let empty_prices = BTreeMap::new();
     for (repo, packages) in repos {
-        render_repo(&mut out, website, root_repo, signed, repo, packages);
+        let repo_prices = prices.get(&repo.name).unwrap_or(&empty_prices);
+        render_repo(
+            &mut out,
+            website,
+            root_repo,
+            signed,
+            currency,
+            repo_prices,
+            repo,
+            packages,
+        );
     }
     let _ = write!(
         out,
@@ -944,6 +1044,7 @@ pre.desc { margin-top: 10px; white-space: pre-wrap; color: var(--silver); font-s
 .version-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .version-num { font-family: ui-monospace, Menlo, monospace; font-size: 15px; font-weight: 800; color: var(--white); margin-right: 2px; }
 .badge-latest { border-color: rgba(116,226,166,0.4); background: rgba(116,226,166,0.14); color: var(--ok); }
+.badge-price { border-color: rgba(255,200,90,0.45); background: rgba(255,200,90,0.14); color: #ffd479; }
 .site-footer { border-top: 1px solid var(--hairline); padding: 24px 0 38px; color: var(--steel); font-size: 12.5px; }
 .footer-inner p { margin: 0; }
 @media (max-width: 640px) {

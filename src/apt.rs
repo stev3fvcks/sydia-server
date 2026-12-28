@@ -118,6 +118,14 @@ async fn serve_apt_file(
         resolve_apt_path(repo.config(), &segments).ok_or_else(ApiError::not_found)?;
     let root = repo.root().to_path_buf();
 
+    // Paid packages are not part of the public pool: their archives are only
+    // served by the authenticated store download endpoint.
+    if let ["pool", _component, _prefix, name, _file] = segments.as_slice() {
+        if crate::commerce::read_paid_names(&root).contains(*name) {
+            return Err(ApiError::not_found());
+        }
+    }
+
     // Defense in depth: canonicalize the candidate and require the final
     // target to be a regular file inside the canonical repository root. This
     // blocks symlinks that escape the repository.
