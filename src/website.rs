@@ -341,8 +341,18 @@ fn package_long_description(meta: &PackageMeta) -> Option<String> {
     let raw = deb822::field(&meta.fields, "Description")?;
     let mut lines = raw.lines();
     lines.next()?;
-    let rest: Vec<&str> = lines.collect();
-    if rest.is_empty() {
+    // In deb822 control fields a blank continuation line is encoded as ".";
+    // turn it back into an empty line for HTML rendering.
+    let rest: Vec<&str> = lines
+        .map(|line| {
+            if line.trim() == "." {
+                ""
+            } else {
+                line.trim_end()
+            }
+        })
+        .collect();
+    if rest.iter().all(|line| line.is_empty()) {
         None
     } else {
         Some(rest.join("\n"))
@@ -1018,6 +1028,35 @@ mod tests {
         assert_eq!(
             display_maintainer("Plain Name").as_deref(),
             Some("Plain Name")
+        );
+    }
+
+    #[test]
+    fn long_description_restores_blank_paragraphs() {
+        let meta = PackageMeta {
+            name: "demo".into(),
+            version: "1.0".into(),
+            architecture: "iphoneos-arm64".into(),
+            component: "main".into(),
+            filename: "pool/main/d/demo/demo_1.0_iphoneos-arm64.deb".into(),
+            size: 1,
+            md5: String::new(),
+            sha1: String::new(),
+            sha256: String::new(),
+            sha512: String::new(),
+            installed_size: None,
+            section: None,
+            description_synopsis: "Short".into(),
+            maintainer: None,
+            depends: String::new(),
+            fields: vec![deb822::ControlField::new(
+                "Description",
+                "Short\nFirst paragraph.\n.\nSecond paragraph.",
+            )],
+        };
+        assert_eq!(
+            package_long_description(&meta).as_deref(),
+            Some("First paragraph.\n\nSecond paragraph.")
         );
     }
 
