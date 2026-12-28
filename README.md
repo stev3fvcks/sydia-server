@@ -1,6 +1,6 @@
 # sydia-server
 
-*Making the jailbreak community AI and modern open-source software development ready.*
+*Making the jailbreak community ready for AI and modern open-source software development.*
 
 `sydia-server` is a secure, dependency-light **APT repository server** for modern
 jailbreak / Cydia-style repositories. Packages are ordinary Debian `.deb`
@@ -11,6 +11,14 @@ small JSON management API for publishing packages.
 Sydia is part of the **Sydia umbrella project**, which builds modern, open,
 security-minded tooling for the jailbreak community. This repository is the
 server component.
+
+> **Official instance:** Sydia's own repository runs this server at
+> <https://repo.sydia.dev/main/> (landing page: <https://sydia.dev>). Its
+> management API is at `https://repo.sydia.dev/api/v1/…`, behind the admin
+> bearer token and fronted by Cloudflare with an encrypted tunnel to the
+> origin — no inbound port is exposed for the service. Everything below still
+> applies to a self-hosted deployment.
+
 
 ## Highlights
 
