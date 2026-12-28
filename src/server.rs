@@ -1,0 +1,136 @@
+//! Router construction and cross-cutting middleware (authentication, security
+//! headers, request logging, JSON 404/405 fallbacks).
+
+use crate::api;
+use crate::apt;
+use crate::error::ApiError;
+use crate::security::{sanitize_for_log, SECURITY_HEADERS};
+use crate::state::AppState;
+use axum::extract::{Request, State};
+use axum::http::header::{self, HeaderName};
+use axum::http::HeaderValue;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use std::time::Instant;
+
+/// Build the complete application router.
+///
+/// Public routes: `GET /healthz`, `GET|HEAD /{repo}/{*path}`.
+/// Management routes: everything under `/api/v1`, each wrapped by the bearer
+/// token middleware. Unknown paths yield JSON 404; wrong methods yield JSON
+/// 405; every response receives the static security headers.
+pub fn build_router(state: AppState) -> Router {
+    let api_router = Router::new()
+        .route("/repos", get(api::list_repos))
+        .route("/repos/{repo}", get(api::get_repo))
+        .route(
+            "/repos/{repo}/packages",
+            get(api::list_packages).put(api::upload_package),
+        )
+        .route(
+            "/repos/{repo}/packages/{name}/{version}/{architecture}",
+            get(api::get_package).delete(api::delete_package),
+        )
+        .route("/repos/{repo}/rebuild", post(api::rebuild_repo))
+        // `route_layer` only wraps matched routes, so unknown /api/v1 paths
+        // still answer with a JSON 404 instead of a 401.
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
+        .fallback(apt::api_not_found)
+        .method_not_allowed_fallback(apt::method_not_allowed);
+
+    Router::new()
+        .route("/healthz", get(apt::healthz))
+        .route("/{repo}/{*path}", get(apt::serve_apt))
+        .nest("/api/v1", api_router)
+        .fallback(apt::root_not_found)
+        .method_not_allowed_fallback(apt::method_not_allowed)
+        .layer(middleware::from_fn(log_requests))
+        .layer(middleware::map_response(security_headers))
+        .with_state(state)
+}
+
+/// Extract a bearer token from an `Authorization` header value. The scheme is
+/// matched case-insensitively; the token must be non-empty and whitespace-free.
+fn parse_bearer_token(header_value: &str) -> Option<&str> {
+    let (scheme, token) = header_value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    if token.is_empty() || token.contains([' ', '\t']) {
+        return None;
+    }
+    Some(token)
+}
+
+/// Bearer-token authentication for the management API. Verification uses a
+/// SHA-256 digest and a constant-time comparison, so it works for tokens of
+/// any length and leaks neither content nor length through timing.
+async fn require_auth(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let authorized = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_bearer_token)
+        .map(|token| state.verify_token(token))
+        .unwrap_or(false);
+    if !authorized {
+        return ApiError::unauthorized().into_response();
+    }
+    next.run(request).await
+}
+
+/// Attach static security headers to every response (including errors).
+async fn security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    for (name, value) in SECURITY_HEADERS {
+        headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+    // API responses default to `no-store`; APT file responses opt into
+    // `no-cache` inside the handler and are left untouched here.
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+/// Request log: method, sanitized path (never the query string or headers),
+/// status and duration. Bodies are never logged.
+async fn log_requests(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = sanitize_for_log(request.uri().path(), 512);
+    let start = Instant::now();
+    let response = next.run(request).await;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    tracing::info!(
+        method = %method,
+        path = %path,
+        status = response.status().as_u16(),
+        elapsed_ms,
+        "request"
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bearer_parsing() {
+        assert_eq!(parse_bearer_token("Bearer abc123"), Some("abc123"));
+        assert_eq!(parse_bearer_token("bearer abc123"), Some("abc123"));
+        assert_eq!(parse_bearer_token("BEARER abc123"), Some("abc123"));
+        assert_eq!(parse_bearer_token("Bearer  abc"), None);
+        assert_eq!(parse_bearer_token("Bearer "), None);
+        assert_eq!(parse_bearer_token("Bearer"), None);
+        assert_eq!(parse_bearer_token("Basic abc123"), None);
+        assert_eq!(parse_bearer_token("Bearer abc def"), None);
+        assert_eq!(parse_bearer_token("Token abc"), None);
+        assert_eq!(parse_bearer_token(""), None);
+    }
+}

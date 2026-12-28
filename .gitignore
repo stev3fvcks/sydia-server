@@ -1,0 +1,20 @@
+# Build output
+/target/
+
+# Local runtime configuration and secrets (never commit these)
+/sydia-server.toml
+/token
+*.token
+.env
+.env.*
+
+# Editor and OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Local test scratch
+/tmp/
+*.deb

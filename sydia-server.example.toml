@@ -1,0 +1,21 @@
+# Sydia server example configuration.
+# Copy to sydia-server.toml (or pass --config <path>) and adjust the paths.
+# Never put a real admin token in this file.
+
+listen = "127.0.0.1:8787"
+data_dir = "/var/lib/sydia"
+max_upload_bytes = 134217728
+# Token resolution order: env SYDIA_ADMIN_TOKEN, then admin_token_file.
+admin_token_file = "/etc/sydia/token"
+
+[[repos]]
+name = "main"
+origin = "Sydia"
+label = "Sydia"
+description = "Packages published with Sydia"
+suites = ["stable"]
+components = ["main"]
+architectures = ["iphoneos-arm64", "iphoneos-arm"]
+
+[signing]
+# optional: key_id = "KEYID"  (uses the system `gpg` binary; no passphrase support, expects an unlocked agent)
