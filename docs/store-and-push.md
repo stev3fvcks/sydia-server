@@ -25,8 +25,8 @@ payment_webhook_secret = "…"              # >= 32 chars, HMAC-SHA256 for the p
 # --- payment_provider = "stripe" (Stripe Checkout) ---
 # stripe_secret_key_file = "/etc/sydia/stripe-secret-key"        # sk_live_… / sk_test_…
 # stripe_webhook_secret_file = "/etc/sydia/stripe-webhook.secret" # whsec_…
-# checkout_success_url = "https://sydia.dev/store?order={order_id}"
-# checkout_cancel_url = "https://sydia.dev/store?cancel={order_id}"
+# checkout_success_url = "https://sydia.dev/?order={order_id}"
+# checkout_cancel_url = "https://sydia.dev/?cancel={order_id}"
 # stripe_api_base = "https://api.stripe.com"                     # override for tests only
 ```
 
