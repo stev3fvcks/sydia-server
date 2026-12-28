@@ -17,6 +17,10 @@ pub const DEFAULT_WEBSITE_TITLE: &str = "Sydia Repository";
 pub const DEFAULT_CURRENCY: &str = "USD";
 /// Event names a plugin webhook can subscribe to.
 pub const PLUGIN_EVENTS: [&str; 2] = ["order.paid", "entitlement.granted"];
+/// Default payment provider (`webhook` = generic HMAC webhook adapter).
+pub const DEFAULT_PAYMENT_PROVIDER: &str = "webhook";
+/// Default maximum devices bound to one account.
+pub const DEFAULT_MAX_DEVICES_PER_ACCOUNT: usize = 5;
 
 const MAX_RELEASE_TEXT_LEN: usize = 200;
 const MAX_LIST_ITEMS: usize = 64;
@@ -85,6 +89,53 @@ fn validate_release_text(what: &str, value: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn validate_path_field(what: &str, path: &Path) -> Result<(), ConfigError> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| err(format!("{what} must be valid UTF-8")))?;
+    if s.is_empty() || s.contains('\0') {
+        return Err(err(format!("{what} must be a non-empty path")));
+    }
+    Ok(())
+}
+
+/// Validate a configured operator URL: HTTPS required, plain HTTP allowed only
+/// for loopback hosts, no whitespace/control characters/userinfo.
+fn validate_operator_url(what: &str, url: &str) -> Result<(), ConfigError> {
+    if url.is_empty() || url.len() > 500 || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(err(format!(
+            "{what} must be a single valid URL (max 500 chars)"
+        )));
+    }
+    let (rest, http) = if let Some(r) = url.strip_prefix("https://") {
+        (r, false)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (r, true)
+    } else {
+        return Err(err(format!(
+            "{what} must start with https:// (http:// only on loopback)"
+        )));
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(err(format!("{what} must have a host and no userinfo")));
+    }
+    if http {
+        let host = authority
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !(host == "localhost" || host == "127.0.0.1" || host == "[::1]") {
+            return Err(err(format!(
+                "{what}: http:// is allowed only for loopback hosts"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_commerce(commerce: &CommerceConfig) -> Result<(), ConfigError> {
     let c = &commerce.currency;
     if c.len() != 3 || !c.bytes().all(|b| b.is_ascii_uppercase()) {
@@ -92,27 +143,85 @@ fn validate_commerce(commerce: &CommerceConfig) -> Result<(), ConfigError> {
             "commerce.currency must be a 3-letter uppercase ISO 4217 code",
         ));
     }
+    if commerce.max_devices_per_account == 0 || commerce.max_devices_per_account > 50 {
+        return Err(err(
+            "commerce.max_devices_per_account must be between 1 and 50",
+        ));
+    }
+    let provider = commerce.payment_provider.as_str();
+    if provider != "webhook" && provider != "stripe" {
+        return Err(err(
+            "commerce.payment_provider must be \"webhook\" or \"stripe\"",
+        ));
+    }
     if let Some(secret) = &commerce.payment_webhook_secret {
         validate_secret("commerce.payment_webhook_secret", secret, 32)?;
     }
     if let Some(file) = &commerce.payment_webhook_secret_file {
-        let s = file
-            .to_str()
-            .ok_or_else(|| err("commerce.payment_webhook_secret_file must be valid UTF-8"))?;
-        if s.is_empty() || s.contains('\0') {
-            return Err(err(
-                "commerce.payment_webhook_secret_file must be a non-empty path",
-            ));
+        validate_path_field("commerce.payment_webhook_secret_file", file)?;
+    }
+    if let Some(secret) = &commerce.stripe_secret_key {
+        validate_secret("commerce.stripe_secret_key", secret, 16)?;
+    }
+    if let Some(file) = &commerce.stripe_secret_key_file {
+        validate_path_field("commerce.stripe_secret_key_file", file)?;
+    }
+    if let Some(secret) = &commerce.stripe_webhook_secret {
+        validate_secret("commerce.stripe_webhook_secret", secret, 16)?;
+    }
+    if let Some(file) = &commerce.stripe_webhook_secret_file {
+        validate_path_field("commerce.stripe_webhook_secret_file", file)?;
+    }
+    if let Some(url) = &commerce.checkout_success_url {
+        validate_operator_url("commerce.checkout_success_url", url)?;
+    }
+    if let Some(url) = &commerce.checkout_cancel_url {
+        validate_operator_url("commerce.checkout_cancel_url", url)?;
+    }
+    if let Some(base) = &commerce.stripe_api_base {
+        validate_operator_url("commerce.stripe_api_base", base)?;
+        if base.ends_with('/') {
+            return Err(err("commerce.stripe_api_base must not end with '/'"));
         }
     }
-    if commerce.enabled
-        && commerce.payment_webhook_secret.is_none()
-        && commerce.payment_webhook_secret_file.is_none()
-        && !commerce.allow_simulated_payments
-    {
-        return Err(err(
-            "commerce.enabled requires payment_webhook_secret or payment_webhook_secret_file (or allow_simulated_payments = true for local development only)",
-        ));
+    if commerce.enabled {
+        match provider {
+            "webhook" => {
+                let has_webhook_secret = commerce.payment_webhook_secret.is_some()
+                    || commerce.payment_webhook_secret_file.is_some();
+                if !has_webhook_secret && !commerce.allow_simulated_payments {
+                    return Err(err(
+                        "commerce.enabled requires payment_webhook_secret or payment_webhook_secret_file (or allow_simulated_payments = true for local development only)",
+                    ));
+                }
+            }
+            "stripe" => {
+                if commerce.stripe_secret_key.is_none() && commerce.stripe_secret_key_file.is_none()
+                {
+                    return Err(err(
+                        "commerce.payment_provider = \"stripe\" requires stripe_secret_key or stripe_secret_key_file",
+                    ));
+                }
+                if commerce.stripe_webhook_secret.is_none()
+                    && commerce.stripe_webhook_secret_file.is_none()
+                {
+                    return Err(err(
+                        "commerce.payment_provider = \"stripe\" requires stripe_webhook_secret or stripe_webhook_secret_file",
+                    ));
+                }
+                if commerce.checkout_success_url.is_none() {
+                    return Err(err(
+                        "commerce.payment_provider = \"stripe\" requires checkout_success_url",
+                    ));
+                }
+                if commerce.checkout_cancel_url.is_none() {
+                    return Err(err(
+                        "commerce.payment_provider = \"stripe\" requires checkout_cancel_url",
+                    ));
+                }
+            }
+            _ => unreachable!(),
+        }
     }
     Ok(())
 }
@@ -305,10 +414,27 @@ pub struct CommerceConfig {
     pub enabled: bool,
     /// ISO 4217 currency code used for new products (default `USD`).
     pub currency: String,
+    /// `webhook` (generic HMAC adapter) or `stripe` (Stripe Checkout).
+    pub payment_provider: String,
     /// HMAC-SHA256 secret for `POST /store/v1/webhooks/payments` (min 32 chars).
     pub payment_webhook_secret: Option<String>,
     /// File containing the payment webhook secret (alternative to the inline value).
     pub payment_webhook_secret_file: Option<PathBuf>,
+    /// Stripe secret API key (`sk_live_…` / `sk_test_…`), inline or from a file.
+    pub stripe_secret_key: Option<String>,
+    pub stripe_secret_key_file: Option<PathBuf>,
+    /// Stripe webhook signing secret (`whsec_…`), inline or from a file.
+    pub stripe_webhook_secret: Option<String>,
+    pub stripe_webhook_secret_file: Option<PathBuf>,
+    /// Redirect URLs for Stripe Checkout; `{order_id}` is replaced when present.
+    pub checkout_success_url: Option<String>,
+    pub checkout_cancel_url: Option<String>,
+    /// Stripe API base URL override (default `https://api.stripe.com`; tests only).
+    pub stripe_api_base: Option<String>,
+    /// Maximum account-bound devices (download authorization), default 5.
+    pub max_devices_per_account: usize,
+    /// Require a bound device token (`X-Sydia-Device-Token`) for paid downloads.
+    pub require_device_for_download: bool,
     /// Local development only: exposes `POST /store/v1/orders/{id}/simulate-pay`.
     /// Never enable this on a public server.
     pub allow_simulated_payments: bool,
@@ -319,8 +445,18 @@ impl Default for CommerceConfig {
         CommerceConfig {
             enabled: false,
             currency: DEFAULT_CURRENCY.to_string(),
+            payment_provider: DEFAULT_PAYMENT_PROVIDER.to_string(),
             payment_webhook_secret: None,
             payment_webhook_secret_file: None,
+            stripe_secret_key: None,
+            stripe_secret_key_file: None,
+            stripe_webhook_secret: None,
+            stripe_webhook_secret_file: None,
+            checkout_success_url: None,
+            checkout_cancel_url: None,
+            stripe_api_base: None,
+            max_devices_per_account: DEFAULT_MAX_DEVICES_PER_ACCOUNT,
+            require_device_for_download: true,
             allow_simulated_payments: false,
         }
     }
@@ -390,9 +526,29 @@ struct CommerceConfigFile {
     #[serde(default)]
     currency: Option<String>,
     #[serde(default)]
+    payment_provider: Option<String>,
+    #[serde(default)]
     payment_webhook_secret: Option<String>,
     #[serde(default)]
     payment_webhook_secret_file: Option<PathBuf>,
+    #[serde(default)]
+    stripe_secret_key: Option<String>,
+    #[serde(default)]
+    stripe_secret_key_file: Option<PathBuf>,
+    #[serde(default)]
+    stripe_webhook_secret: Option<String>,
+    #[serde(default)]
+    stripe_webhook_secret_file: Option<PathBuf>,
+    #[serde(default)]
+    checkout_success_url: Option<String>,
+    #[serde(default)]
+    checkout_cancel_url: Option<String>,
+    #[serde(default)]
+    stripe_api_base: Option<String>,
+    #[serde(default)]
+    max_devices_per_account: Option<usize>,
+    #[serde(default)]
+    require_device_for_download: Option<bool>,
     #[serde(default)]
     allow_simulated_payments: bool,
 }
@@ -528,8 +684,22 @@ impl Config {
             Some(c) => CommerceConfig {
                 enabled: c.enabled,
                 currency: c.currency.unwrap_or_else(|| DEFAULT_CURRENCY.to_string()),
+                payment_provider: c
+                    .payment_provider
+                    .unwrap_or_else(|| DEFAULT_PAYMENT_PROVIDER.to_string()),
                 payment_webhook_secret: c.payment_webhook_secret,
                 payment_webhook_secret_file: c.payment_webhook_secret_file,
+                stripe_secret_key: c.stripe_secret_key,
+                stripe_secret_key_file: c.stripe_secret_key_file,
+                stripe_webhook_secret: c.stripe_webhook_secret,
+                stripe_webhook_secret_file: c.stripe_webhook_secret_file,
+                checkout_success_url: c.checkout_success_url,
+                checkout_cancel_url: c.checkout_cancel_url,
+                stripe_api_base: c.stripe_api_base,
+                max_devices_per_account: c
+                    .max_devices_per_account
+                    .unwrap_or(DEFAULT_MAX_DEVICES_PER_ACCOUNT),
+                require_device_for_download: c.require_device_for_download.unwrap_or(true),
                 allow_simulated_payments: c.allow_simulated_payments,
             },
             None => CommerceConfig::default(),

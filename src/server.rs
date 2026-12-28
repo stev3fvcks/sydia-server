@@ -13,7 +13,7 @@ use axum::http::header::{self, HeaderName};
 use axum::http::HeaderValue;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 use std::time::Instant;
 
@@ -66,13 +66,24 @@ pub fn build_router(state: AppState) -> Router {
     // their own bearer tokens inside the handlers; everything else is open.
     let store_router = Router::new()
         .route("/meta", get(store_api::store_meta))
+        .route("/products", get(store_api::all_public_products))
         .route("/repos/{repo}/products", get(store_api::public_products))
         .route("/accounts", post(store_api::create_account))
+        .route("/accounts/recover", post(store_api::recover_account))
         .route("/me/entitlements", get(store_api::my_entitlements))
+        .route(
+            "/me/devices",
+            get(store_api::list_account_devices).post(store_api::bind_account_device),
+        )
+        .route(
+            "/me/devices/{device_id}",
+            delete(store_api::remove_account_device),
+        )
         .route("/orders", post(store_api::create_order))
         .route("/orders/{id}", get(store_api::get_order))
         .route("/orders/{id}/simulate-pay", post(store_api::simulate_pay))
         .route("/webhooks/payments", post(store_api::payment_webhook))
+        .route("/webhooks/stripe", post(store_api::stripe_webhook))
         .route(
             "/download/{repo}/{name}/{version}/{architecture}",
             get(store_api::download_paid),

@@ -1,6 +1,6 @@
 # Store, paid packages, push notifications & plugins
 
-`sydia-server` 0.3 adds a complete paid-package pipeline and an in-house push
+`sydia-server` 0.4 adds a complete paid-package pipeline and an in-house push
 service that does not depend on Apple's developer programme or APNs. Everything
 is opt-in through the `[commerce]` and `[[plugins]]` tables in
 `sydia-server.toml`.
@@ -11,20 +11,42 @@ is opt-in through the `[commerce]` and `[[plugins]]` tables in
 [commerce]
 enabled = true
 currency = "USD"                          # ISO 4217, 3 uppercase letters
+payment_provider = "webhook"              # "webhook" (generic HMAC adapter) or "stripe"
+allow_simulated_payments = false          # never true on a public server
+
+# Device binding (App-Store-style download authorization, safe defaults):
+max_devices_per_account = 5               # 1..50
+require_device_for_download = true        # X-Sydia-Device-Token required for paid downloads
+
+# --- payment_provider = "webhook" (your own payment adapter) ---
 payment_webhook_secret = "…"              # >= 32 chars, HMAC-SHA256 for the payment webhook
 # payment_webhook_secret_file = "/etc/sydia/payment-webhook.secret"
-allow_simulated_payments = false          # never true on a public server
+
+# --- payment_provider = "stripe" (Stripe Checkout) ---
+# stripe_secret_key_file = "/etc/sydia/stripe-secret-key"        # sk_live_… / sk_test_…
+# stripe_webhook_secret_file = "/etc/sydia/stripe-webhook.secret" # whsec_…
+# checkout_success_url = "https://sydia.dev/store?order={order_id}"
+# checkout_cancel_url = "https://sydia.dev/store?cancel={order_id}"
+# stripe_api_base = "https://api.stripe.com"                     # override for tests only
 ```
 
-`enabled = true` requires `payment_webhook_secret` (or its `_file` variant)
-unless `allow_simulated_payments = true`, which is meant for local development
-and tests only (it exposes `POST /store/v1/orders/{id}/simulate-pay`).
+Secrets can be inline (`*_secret` / `stripe_secret_key`) or read from a file
+(`*_secret_file`) so they do not have to live in the main config. Redirect
+URLs must be HTTPS (plain HTTP only on loopback); `{order_id}` is replaced with
+the order id when Stripe redirects the buyer back.
+
+With `payment_provider = "webhook"`, `enabled = true` requires
+`payment_webhook_secret` (or its `_file` variant) unless
+`allow_simulated_payments = true`, which is meant for local development and
+tests only (it exposes `POST /store/v1/orders/{id}/simulate-pay`). With
+`payment_provider = "stripe"`, the Stripe secret key, Stripe webhook signing
+secret and both redirect URLs are required.
 
 State is stored under `<data_dir>/.sydia/commerce/`:
 
 | File | Purpose |
 | --- | --- |
-| `state.json` (0600) | accounts (token SHA-256 only), orders, entitlements, products, push devices, push message ring buffer (last 500) |
+| `state.json` (0600) | accounts (token + recovery key SHA-256 only), orders, entitlements, products, account-bound devices, push devices, push message ring buffer (last 500) |
 | `receipt.key` (0600) | Ed25519 signing key for entitlement receipts (generated on first start; back it up) |
 
 ## Anti-theft model
@@ -37,63 +59,125 @@ State is stored under `<data_dir>/.sydia/commerce/`:
    `Packages`, `Packages.gz`, `Packages.xz` (both `/…` and named paths), and
    public requests for its `pool/…deb` (on the repo root or `/{repo}/…`) answer
    `404 not_found`. Removing the price restores the package to the public repo.
-3. **Licensed downloads require an entitlement.** The only way to fetch a paid
-   archive is `GET /store/v1/download/{repo}/{name}/{version}/{architecture}`
-   with `Authorization: Bearer <account_token>`. Without a valid token → `401`;
-   without a matching entitlement → `403 entitlement_required`.
-4. **Accounts.** `POST /store/v1/accounts` creates an anonymous account and
-   returns `account_id` + `account_token` (64 hex chars) **once**. Only the
-   SHA-256 digest of tokens is stored; comparison is constant-time. Losing the
-   token means losing access to purchases — store it in the Keychain.
-5. **Orders.** `POST /store/v1/orders` (account token) creates a pending order
+   The store catalog (`/store/v1/products`) is the only public listing and
+   carries latest package metadata (title, synopsis, version, architecture,
+   section, size, installed size, sha256, depends).
+3. **Licensed downloads require an entitlement and a bound device.** The only
+   way to fetch a paid archive is
+   `GET /store/v1/download/{repo}/{name}/{version}/{architecture}` with
+   `Authorization: Bearer <account_token>`. Without a valid account token →
+   `401`; without a matching entitlement → `403 entitlement_required`; without
+   a device token bound to that account → `403 device_required` (when
+   `require_device_for_download = true`, the default). With a wrong/revoked
+   device token → `401`. `require_device_for_download = false` keeps the
+   account-token-only behaviour for older clients.
+4. **Accounts with single-use recovery.** `POST /store/v1/accounts` creates an
+   anonymous account and returns `account_id`, `account_token` (64 hex chars)
+   and `recovery_key` (`rec_…`) **once**. Only SHA-256 digests of the token and
+   recovery key are stored; comparisons are constant-time. Losing both the
+   token and the recovery key means losing access to purchases — store them in
+   the Keychain.
+5. **Account recovery / restore on a new device.**
+   `POST /store/v1/accounts/recover` with `{"recovery_key":"rec_…"}` rotates
+   the account token and issues a new recovery key (single use: replaying the
+   old key fails with `401`). Devices previously bound to the account remain
+   bound.
+6. **Device binding and limits.** `POST /store/v1/me/devices` (account token)
+   with `{"id":"<stable client device id>","name":"iPhone"}` binds a device and
+   returns `device_id` + `device_token` **once** (`201`). Re-binding the same
+   `id` rotates its token without consuming another slot; a new device beyond
+   `max_devices_per_account` fails with `409 device_limit_reached`.
+   `GET /store/v1/me/devices` lists metadata only (no digests);
+   `DELETE /store/v1/me/devices/{device_id}` revokes a device and frees its
+   slot. Devices enable revocable authorization and raise the bar against
+   casual token sharing (a distributed `.deb` is still a plain archive once
+   downloaded, as with any jailbreak package).
+7. **Orders.** `POST /store/v1/orders` (account token) creates a pending order
    for a product with the server-side price. One entitlement per
    account/repo/product; a second order after purchase answers
    `409 already_owned`.
-6. **Payment webhook.** A payment provider adapter (Stripe/PayPal/… – anything
-   that can send an HTTP request) calls `POST /store/v1/webhooks/payments`:
-
-   ```http
-   POST /store/v1/webhooks/payments
-   Content-Type: application/json
-   X-Sydia-Signature: sha256=<hex(HMAC-SHA256(payment_webhook_secret, raw_body))>
-
-   {"order_id":"ord_…","provider_txn_id":"txn_…","amount_cents":299}
-   ```
-
-   The server checks the signature in constant time, requires `amount_cents`
-   to equal the order amount (`422 amount_mismatch` otherwise) and marks the
-   order paid idempotently (replays return the same entitlement). Marking paid
-   issues the entitlement and receipt and emits plugin events.
-7. **Signed receipts.** Each entitlement carries
+8. **Payment provider.** Either Stripe Checkout (below) or your own adapter
+   that calls the HMAC-authenticated generic webhook. Both require the exact
+   amount, are idempotent on replay, issue the entitlement + signed receipt and
+   emit plugin webhooks only on the pending → paid transition.
+9. **Signed receipts.** Each entitlement carries
    `receipt = {"payload": {v, account_id, repo, product, order_id, issued_at}, "signature": "<base64 Ed25519>"}`.
    Signature is over `serde_json::to_vec(&payload)` (compact JSON, field order
    as shown). The public key is at `GET /store/v1/meta` →
    `receipt_public_key` (base64 raw 32-byte Ed25519 key). Clients can verify a
    receipt offline; tampering with the payload or signature fails verification.
-8. **Restore.** `GET /store/v1/me/entitlements` returns every entitlement for
-   the account (the SDK's "restore purchases" is simply this call with the
-   stored account token).
+10. **Restore.** `GET /store/v1/me/entitlements` returns every entitlement for
+    the account (the SDK's "restore purchases" is simply this call with the
+    stored account token).
+
+## Payment providers
+
+### Stripe Checkout (`payment_provider = "stripe"`)
+
+1. `POST /store/v1/orders` creates the pending order and the server calls
+   `POST https://api.stripe.com/v1/checkout/sessions` (form-encoded,
+   `Idempotency-Key: <order_id>`) with the order id as `client_reference_id`
+   and metadata, the exact server price as `unit_amount`/`currency` and
+   `success_url`/`cancel_url` from config. The response order includes
+   `checkout_url` (the hosted Stripe Checkout page, `https://checkout.stripe.com/…`)
+   and `payment_provider: "stripe"`. If Stripe rejects the request the server
+   answers `502 payment_provider_error` and discards the pending order, so no
+   dead order is left behind.
+2. Configure Stripe to send webhooks to
+   `POST https://<your-server>/store/v1/webhooks/stripe` with at least
+   `checkout.session.completed` and `checkout.session.async_payment_succeeded`.
+3. The server verifies `Stripe-Signature` (`t=<unix>,v1=<hex>[,v1=…]`, HMAC-SHA256
+   over `"{t}.{raw_body}"` with `stripe_webhook_secret`, 300 s timestamp
+   tolerance, constant-time compare), ignores unpaid sessions and unrelated
+   event types, rejects wrong currency (`422 currency_mismatch`) and wrong
+   amount (`422 amount_mismatch`), and marks the order paid with
+   `provider_txn_id` = payment intent (or session) id. Replays are idempotent;
+   unknown orders are acknowledged with `{"received":true,"ignored":true}` so
+   Stripe does not retry forever. Malformed events → `400`; bad signature → `401
+   invalid_signature`; no Stripe configured → `503 stripe_unconfigured`.
+
+### Generic adapter webhook (`payment_provider = "webhook"`)
+
+A payment provider adapter (any service that can send an HTTP request and
+holds the webhook secret) calls `POST /store/v1/webhooks/payments`:
+
+```http
+POST /store/v1/webhooks/payments
+Content-Type: application/json
+X-Sydia-Signature: sha256=<hex(HMAC-SHA256(payment_webhook_secret, raw_body))>
+
+{"order_id":"ord_…","provider_txn_id":"txn_…","amount_cents":299}
+```
+
+The signature is checked in constant time and `amount_cents` must equal the
+order amount.
 
 ### Development payments
 
 With `allow_simulated_payments = true`, `POST /store/v1/orders/{id}/simulate-pay`
-(account token) marks the caller's own order paid and returns
-`{"order": …, "entitlement": …}`. With the flag off it answers
-`403 forbidden`.
+(account token) marks the caller's own order paid, issues the entitlement and
+returns `{"order": …, "entitlement": …}`. With the flag off it answers
+`403 forbidden`. Never enable it on a public server.
 
 ## Store API (`/store/v1`)
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| `GET` | `/meta` | none | `{enabled, currency, receipt_public_key, simulated_payments, webhook_configured}` |
-| `GET` | `/repos/{repo}/products` | none | Public catalog of paid products |
-| `POST` | `/accounts` | none | Create account → `201 {account_id, account_token}` |
+| `GET` | `/meta` | none | `{enabled, currency, receipt_public_key, simulated_payments, webhook_configured, payment_provider, checkout_configured, device_binding_required, max_devices_per_account}` |
+| `GET` | `/products` | none | Public paid catalog across all repos (enriched with package metadata) |
+| `GET` | `/repos/{repo}/products` | none | Public paid catalog for one repo (same fields) |
+| `POST` | `/accounts` | none | Create account → `201 {account_id, account_token, recovery_key}` |
+| `POST` | `/accounts/recover` | recovery key | `{recovery_key}` → new `{account_id, account_token, recovery_key}`; invalidates the old token/key |
 | `GET` | `/me/entitlements` | account | Owned packages with signed receipts |
-| `POST` | `/orders` | account | `{repo, product}` → `201 {order}` |
+| `GET` | `/me/devices` | account | Bound devices + `max_devices` (metadata only) |
+| `POST` | `/me/devices` | account | `{id, name?}` → `201 {device_id, device_token, name}`; `409 device_limit_reached` at the limit |
+| `DELETE` | `/me/devices/{device_id}` | account | Revoke a bound device |
+| `POST` | `/orders` | account | `{repo, product}` → `201 {order}` (includes `checkout_url` in Stripe mode) |
 | `GET` | `/orders/{id}` | account | Order status |
-| `POST` | `/orders/{id}/simulate-pay` | account | Dev only (flag) |
-| `POST` | `/webhooks/payments` | HMAC | Payment provider callback |
-| `GET` | `/download/{repo}/{name}/{version}/{architecture}` | account | Licensed `.deb` download |
+| `POST` | `/orders/{id}/simulate-pay` | account | Dev only (`allow_simulated_payments`) |
+| `POST` | `/webhooks/payments` | HMAC header | Generic payment provider callback |
+| `POST` | `/webhooks/stripe` | `Stripe-Signature` | Stripe webhook callback |
+| `GET` | `/download/{repo}/{name}/{version}/{architecture}` | account + device | Licensed `.deb` download (`X-Sydia-Device-Token` when device binding is required) |
 | `POST` | `/push/devices` | none | Register device (optional `name`, `topics`) → `201 {device_id, push_token, topics}` |
 | `PUT` | `/push/devices/topics` | device | Replace topic subscriptions |
 | `DELETE` | `/push/devices` | device | Unregister |
@@ -182,7 +266,10 @@ only).
 
 ## Client SDKs
 
-The `sydia-sdk` repository (Objective-C core for old iOS + Swift wrapper)
-implements account storage, store purchasing, receipt verification, restore
-and push registration/polling on top of these endpoints. Sydia itself is being
-wired to the store in the app layer.
+The [`sydia-sdk`](https://github.com/stev3fvcks/sydia-sdk) 0.2 repository
+(Objective-C core for iOS 12+ + Swift overlay) implements accounts, recovery,
+device binding, paid catalog, orders with `checkoutURL`, offline Ed25519
+receipt verification, licensed downloads, restore and push registration /
+polling on top of these endpoints. The Sydia app 0.3 integrates the SDK with a
+Store tab, checkout sheet, Store Account sheet (recovery key + bound devices)
+and local notifications for the in-house push service.

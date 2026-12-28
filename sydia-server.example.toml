@@ -44,8 +44,21 @@ title = "Sydia Repository"
 [commerce]
 enabled = false
 currency = "USD"
-# payment_webhook_secret = "at-least-32-chars-hmac-secret"   # or payment_webhook_secret_file
+payment_provider = "webhook"      # "webhook" (generic HMAC adapter) or "stripe" (Stripe Checkout)
+# max_devices_per_account = 5     # 1..50 bound devices per account
+# require_device_for_download = true
 # allow_simulated_payments = true   # LOCAL DEVELOPMENT ONLY — never on a public server
+
+# Generic webhook adapter:
+# payment_webhook_secret = "at-least-32-chars-hmac-secret"   # or payment_webhook_secret_file
+# payment_webhook_secret_file = "/etc/sydia/payment-webhook.secret"
+
+# Stripe Checkout provider (set payment_provider = "stripe"):
+# stripe_secret_key_file = "/etc/sydia/stripe-secret-key"          # sk_live_… (0600)
+# stripe_webhook_secret_file = "/etc/sydia/stripe-webhook.secret"  # whsec_… (0600)
+# checkout_success_url = "https://sydia.dev/store?order={order_id}"
+# checkout_cancel_url = "https://sydia.dev/store?cancel={order_id}"
+# stripe_api_base = "https://api.stripe.com"   # override for local tests only
 
 # Webhook / external-backend plugins (push backends, purchase fulfilment).
 # [[plugins]]

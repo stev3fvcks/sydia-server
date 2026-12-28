@@ -22,6 +22,7 @@ pub mod sign;
 pub mod state;
 pub mod store;
 pub mod store_api;
+pub mod stripe;
 pub mod token;
 pub mod version;
 pub mod website;

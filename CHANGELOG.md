@@ -4,6 +4,48 @@ All notable changes to `sydia-server` are documented in this file. The format
 is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-29
+
+### Added
+
+- **Stripe Checkout payment provider** (`commerce.payment_provider = "stripe"`):
+  order creation calls the Stripe API with the order id as `Idempotency-Key`
+  and returns `checkout_url`; `POST /store/v1/webhooks/stripe` verifies the
+  timestamped `Stripe-Signature` (300 s tolerance), ignores unpaid/unrelated
+  events, rejects amount/currency mismatches and completes orders
+  idempotently. Failed session creation returns `502 payment_provider_error`
+  and discards the pending order. Secrets and redirect URLs are validated at
+  startup; `stripe_api_base` is overridable for tests.
+- **Account recovery**: `POST /store/v1/accounts` now also returns a single-use
+  `recovery_key`; `POST /store/v1/accounts/recover` rotates the account token
+  and recovery key (old key/token invalidated).
+- **Account-bound devices** (default on): `POST/GET /store/v1/me/devices`,
+  `DELETE /store/v1/me/devices/{device_id}`; config
+  `max_devices_per_account` (default 5) and `require_device_for_download`
+  (default true). Licensed downloads require `X-Sydia-Device-Token` belonging
+  to the account (`403 device_required` / `401`); re-binding the same device id
+  rotates its token without using another slot. Revoking a device frees a slot.
+- **All-repo paid catalog** `GET /store/v1/products`; product responses for
+  both `/products` and `/repos/{repo}/products` are enriched with latest
+  package metadata (`title`, `synopsis`, `version`, `architecture`, `section`,
+  `size_bytes`, `installed_size_kib`, `sha256`, `depends`).
+- `/store/v1/meta` now reports `payment_provider`, `checkout_configured`,
+  `device_binding_required` and `max_devices_per_account`.
+
+### Changed
+
+- Orders carry `checkout_url` and `payment_provider` in Stripe mode; provider
+  session ids are stored internally and never serialized.
+- Plugin events (`order.paid`, `entitlement.granted`) are emitted only on the
+  pending → paid transition, so replayed payment webhooks do not duplicate
+  events.
+- New `src/stripe.rs` module (Checkout session creation, signature verification,
+  event parsing) with unit tests; `tests/commerce.rs` now has 9 end-to-end
+  commerce/push/plugin tests including the full Stripe checkout + webhook flow,
+  account recovery, device limits and config validation.
+- Docs (`docs/store-and-push.md`, README, SECURITY, example config) updated for
+  the payment providers, recovery and device-binding model.
+
 ## [Unreleased]
 
 ## [0.3.0] - 2026-12-29

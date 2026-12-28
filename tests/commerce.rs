@@ -8,13 +8,13 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
-use axum::Router;
+use axum::{Json, Router};
 use common::*;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 use sydia_server::commerce::{hmac_sha256, Commerce};
-use sydia_server::config::{CommerceConfig, PluginConfig, WebsiteConfig};
+use sydia_server::config::{CommerceConfig, Config, PluginConfig, WebsiteConfig};
 use tokio::sync::Mutex;
 
 const WEBHOOK_SECRET: &str = "webhook-secret-0123456789abcdef-0123456789";
@@ -26,8 +26,8 @@ fn enabled_commerce(simulated: bool) -> CommerceConfig {
         enabled: true,
         currency: "USD".into(),
         payment_webhook_secret: Some(WEBHOOK_SECRET.into()),
-        payment_webhook_secret_file: None,
         allow_simulated_payments: simulated,
+        ..Default::default()
     }
 }
 
@@ -63,13 +63,42 @@ async fn send_json(
 }
 
 async fn create_account(app: &Router) -> (String, String) {
+    let (account_id, token, _) = create_account_with_recovery(app, "device-one").await;
+    (account_id, token)
+}
+
+async fn create_account_with_recovery(app: &Router, device_id: &str) -> (String, String, String) {
     let res = send_json(app, "POST", "/store/v1/accounts", None, None).await;
     assert_eq!(res.status, 201, "{}", res.text());
     let body = res.json();
-    (
-        body["account_id"].as_str().unwrap().to_string(),
-        body["account_token"].as_str().unwrap().to_string(),
+    let account_id = body["account_id"].as_str().unwrap().to_string();
+    let account_token = body["account_token"].as_str().unwrap().to_string();
+    let recovery_key = body["recovery_key"].as_str().unwrap().to_string();
+    assert!(recovery_key.starts_with("rec_"));
+    let reg = send_json(
+        app,
+        "POST",
+        "/store/v1/me/devices",
+        Some(&account_token),
+        Some(json!({"id": device_id, "name": "Test iPhone"})),
     )
+    .await;
+    assert_eq!(reg.status, 201, "{}", reg.text());
+    assert_eq!(reg.json()["device_id"], device_id);
+    (account_id, account_token, recovery_key)
+}
+
+async fn device_token_for(app: &Router, account_token: &str, device_id: &str) -> String {
+    let reg = send_json(
+        app,
+        "POST",
+        "/store/v1/me/devices",
+        Some(account_token),
+        Some(json!({"id": device_id})),
+    )
+    .await;
+    assert_eq!(reg.status, 201, "{}", reg.text());
+    reg.json()["device_token"].as_str().unwrap().to_string()
 }
 
 async fn publish(app: &Router, deb: &[u8]) {
@@ -246,15 +275,37 @@ async fn paid_package_flow_end_to_end() {
     // Public catalog.
     let catalog = send_json(&app, "GET", "/store/v1/repos/main/products", None, None).await;
     assert_eq!(catalog.status, 200);
-    assert_eq!(catalog.json()["products"][0]["name"], "paidapp");
-    assert_eq!(catalog.json()["products"][0]["price_cents"], 299);
+    let catalog_json = catalog.json();
+    let product = &catalog_json["products"][0];
+    assert_eq!(product["name"], "paidapp");
+    assert_eq!(product["price_cents"], 299);
+    assert_eq!(product["title"], "paidapp");
+    assert_eq!(product["synopsis"], "Test package paidapp");
+    assert_eq!(product["version"], "1.0.0");
+    assert_eq!(product["architecture"], "iphoneos-arm64");
+    assert_eq!(product["section"], "Tweaks");
+    assert_eq!(product["size_bytes"], paid_deb.len());
+    assert_eq!(product["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(product["installed_size_kib"], 42);
+    assert_eq!(product["depends"], "firmware (>= 1.0), mobilesubstrate");
+    // All-repos catalog used by apps that do not know repo names.
+    let all_catalog = send_json(&app, "GET", "/store/v1/products", None, None).await;
+    assert_eq!(all_catalog.status, 200);
+    assert_eq!(all_catalog.json()["products"][0]["repo"], "main");
+    assert_eq!(all_catalog.json()["products"][0]["name"], "paidapp");
+    assert_eq!(all_catalog.json()["products"][0]["version"], "1.0.0");
 
     // 3. Accounts.
-    let (account_id, account_token) = create_account(&app).await;
+    let (account_id, account_token, recovery_key) =
+        create_account_with_recovery(&app, "paid-device").await;
     assert!(account_id.starts_with("acc_"));
     assert_eq!(account_token.len(), 64);
-    let (other_id, other_token) = create_account(&app).await;
+    assert!(recovery_key.starts_with("rec_"));
+    let (other_id, other_token, _) = create_account_with_recovery(&app, "other-device").await;
     assert_ne!(account_id, other_id);
+    let device_token = device_token_for(&app, &account_token, "paid-device").await;
+    assert_eq!(device_token.len(), 64);
+    let other_device_token = device_token_for(&app, &other_token, "other-device").await;
 
     // Auth failures on account endpoints.
     let unauth = send_json(&app, "GET", "/store/v1/me/entitlements", None, None).await;
@@ -351,6 +402,7 @@ async fn paid_package_flow_end_to_end() {
         &app,
         req("GET", download_uri)
             .header("authorization", format!("Bearer {account_token}"))
+            .header("x-sydia-device-token", &device_token)
             .body(Body::empty())
             .unwrap(),
     )
@@ -366,6 +418,7 @@ async fn paid_package_flow_end_to_end() {
             "/store/v1/download/main/freepkg/1.0.0/iphoneos-arm64",
         )
         .header("authorization", format!("Bearer {account_token}"))
+        .header("x-sydia-device-token", &device_token)
         .body(Body::empty())
         .unwrap(),
     )
@@ -429,6 +482,10 @@ async fn paid_package_flow_end_to_end() {
     assert_eq!(meta["enabled"], true);
     assert_eq!(meta["currency"], "USD");
     assert_eq!(meta["webhook_configured"], true);
+    assert_eq!(meta["payment_provider"], "webhook");
+    assert_eq!(meta["checkout_configured"], false);
+    assert_eq!(meta["device_binding_required"], true);
+    assert_eq!(meta["max_devices_per_account"], 5);
     let public_key = meta["receipt_public_key"].as_str().unwrap().to_string();
     let parsed: sydia_server::commerce::Receipt = serde_json::from_value(receipt.clone()).unwrap();
     assert!(Commerce::verify_receipt(&parsed, &public_key));
@@ -469,10 +526,32 @@ async fn paid_package_flow_end_to_end() {
     assert_eq!(list[0]["product"], "paidapp");
     assert_eq!(list[0]["receipt"]["payload"]["order_id"], order_id.as_str());
 
+    // Download without a bound device token is rejected even when entitled.
+    let no_device = send_read(
+        &app,
+        req("GET", download_uri)
+            .header("authorization", format!("Bearer {account_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(no_device.status, 403);
+    assert_eq!(no_device.error_code(), "device_required");
+    let bad_device = send_read(
+        &app,
+        req("GET", download_uri)
+            .header("authorization", format!("Bearer {account_token}"))
+            .header("x-sydia-device-token", &other_device_token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(bad_device.status, 401);
     let download = send_read(
         &app,
         req("GET", download_uri)
             .header("authorization", format!("Bearer {account_token}"))
+            .header("x-sydia-device-token", &device_token)
             .body(Body::empty())
             .unwrap(),
     )
@@ -497,6 +576,7 @@ async fn paid_package_flow_end_to_end() {
         &app,
         req("GET", download_uri)
             .header("authorization", format!("Bearer {other_token}"))
+            .header("x-sydia-device-token", &other_device_token)
             .body(Body::empty())
             .unwrap(),
     )
@@ -551,6 +631,7 @@ async fn paid_package_flow_end_to_end() {
         &app,
         req("GET", download_uri)
             .header("authorization", format!("Bearer {account_token}"))
+            .header("x-sydia-device-token", &device_token)
             .body(Body::empty())
             .unwrap(),
     )
@@ -1165,4 +1246,675 @@ architectures = ["iphoneos-arm64"]
         "t".repeat(32)
     );
     assert!(Config::from_toml_str(&local).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Account recovery, device binding & limits
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn account_recovery_and_device_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path(), 16 * 1024 * 1024);
+    cfg.commerce = CommerceConfig {
+        max_devices_per_account: 2,
+        ..enabled_commerce(true)
+    };
+    let app = test_app_with(cfg, TEST_TOKEN);
+
+    let created = send_json(&app, "POST", "/store/v1/accounts", None, None).await;
+    assert_eq!(created.status, 201);
+    let account_id = created.json()["account_id"].as_str().unwrap().to_string();
+    let token = created.json()["account_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let recovery_key = created.json()["recovery_key"].as_str().unwrap().to_string();
+    assert!(recovery_key.starts_with("rec_"));
+    assert_eq!(recovery_key.len(), 4 + 48);
+
+    // Binding requires the account token.
+    let unauth = send_json(
+        &app,
+        "POST",
+        "/store/v1/me/devices",
+        None,
+        Some(json!({"id": "dev-a"})),
+    )
+    .await;
+    assert_eq!(unauth.status, 401);
+    // Device ids have a strict grammar.
+    for bad in ["", "a", "has space", "../escape", &"x".repeat(65)] {
+        let res = send_json(
+            &app,
+            "POST",
+            "/store/v1/me/devices",
+            Some(&token),
+            Some(json!({"id": bad})),
+        )
+        .await;
+        assert_eq!(res.status, 400, "id={bad:?}");
+    }
+
+    // First two devices bind; the third hits the limit.
+    let bind = |id: &str, name: Option<&str>| {
+        let app = app.clone();
+        let token = token.clone();
+        let id = id.to_string();
+        let name = name.map(str::to_string);
+        async move {
+            let mut body = json!({ "id": id });
+            if let Some(name) = name {
+                body["name"] = json!(name);
+            }
+            send_json(
+                &app,
+                "POST",
+                "/store/v1/me/devices",
+                Some(&token),
+                Some(body),
+            )
+            .await
+        }
+    };
+    let first = bind("dev-a", Some("iPhone")).await;
+    assert_eq!(first.status, 201, "{}", first.text());
+    let first_token = first.json()["device_token"].as_str().unwrap().to_string();
+    assert_eq!(first.json()["device_id"], "dev-a");
+    assert_eq!(first.json()["name"], "iPhone");
+    let second = bind("dev-b", None).await;
+    assert_eq!(second.status, 201);
+    let second_token = second.json()["device_token"].as_str().unwrap().to_string();
+    let third = bind("dev-c", Some("iPad")).await;
+    assert_eq!(third.status, 409);
+    assert_eq!(third.error_code(), "device_limit_reached");
+    // Re-binding an existing device rotates its token without using a slot.
+    let rebound = bind("dev-a", Some("iPhone 2")).await;
+    assert_eq!(rebound.status, 201);
+    let rebound_token = rebound.json()["device_token"].as_str().unwrap().to_string();
+    assert_ne!(rebound_token, first_token);
+    assert_eq!(rebound.json()["name"], "iPhone 2");
+    assert!(
+        bind("dev-c", None).await.status == 409,
+        "still at the limit"
+    );
+
+    // Device listing exposes metadata only (no token hashes).
+    let listed = send_json(&app, "GET", "/store/v1/me/devices", Some(&token), None).await;
+    assert_eq!(listed.status, 200);
+    let listed_json = listed.json();
+    assert_eq!(listed_json["account_id"], account_id.as_str());
+    assert_eq!(listed_json["max_devices"], 2);
+    let devices = listed_json["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    assert!(devices.iter().all(|d| d.get("token_sha256").is_none()));
+    assert!(devices
+        .iter()
+        .any(|d| d["device_id"] == "dev-a" && d["name"] == "iPhone 2"));
+    assert!(devices.iter().any(|d| d["device_id"] == "dev-b"));
+
+    // Freeing a slot lets a new device bind.
+    let removed = send_read(
+        &app,
+        req("DELETE", "/store/v1/me/devices/dev-b")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(removed.status, 200);
+    let missing = send_read(
+        &app,
+        req("DELETE", "/store/v1/me/devices/dev-b")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(missing.status, 404);
+    let rebind_c = bind("dev-c", Some("iPad")).await;
+    assert_eq!(rebind_c.status, 201);
+
+    // Recovery rotates the account token and the recovery key (single use).
+    let recovered = send_json(
+        &app,
+        "POST",
+        "/store/v1/accounts/recover",
+        None,
+        Some(json!({ "recovery_key": recovery_key })),
+    )
+    .await;
+    assert_eq!(recovered.status, 200, "{}", recovered.text());
+    let new_token = recovered.json()["account_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let new_recovery = recovered.json()["recovery_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(new_token, token);
+    assert_ne!(new_recovery, recovery_key);
+    assert_eq!(recovered.json()["account_id"], account_id.as_str());
+    // Old bearer token no longer works; new one does.
+    let old_auth = send_json(&app, "GET", "/store/v1/me/entitlements", Some(&token), None).await;
+    assert_eq!(old_auth.status, 401);
+    let new_auth = send_json(
+        &app,
+        "GET",
+        "/store/v1/me/entitlements",
+        Some(&new_token),
+        None,
+    )
+    .await;
+    assert_eq!(new_auth.status, 200);
+    // Old recovery key is single-use; unknown/garbage keys are rejected.
+    let replay = send_json(
+        &app,
+        "POST",
+        "/store/v1/accounts/recover",
+        None,
+        Some(json!({ "recovery_key": recovery_key })),
+    )
+    .await;
+    assert_eq!(replay.status, 401);
+    let garbage = send_json(
+        &app,
+        "POST",
+        "/store/v1/accounts/recover",
+        None,
+        Some(json!({ "recovery_key": "rec_not-a-real-key-0000000000000000" })),
+    )
+    .await;
+    assert_eq!(garbage.status, 401);
+    // The new recovery key works and invalidates new_token.
+    let recovered_again = send_json(
+        &app,
+        "POST",
+        "/store/v1/accounts/recover",
+        None,
+        Some(json!({ "recovery_key": new_recovery })),
+    )
+    .await;
+    assert_eq!(recovered_again.status, 200);
+    let third_token = recovered_again.json()["account_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        send_json(
+            &app,
+            "GET",
+            "/store/v1/me/entitlements",
+            Some(&new_token),
+            None
+        )
+        .await
+        .status,
+        401
+    );
+    assert_eq!(
+        send_json(
+            &app,
+            "GET",
+            "/store/v1/me/entitlements",
+            Some(&third_token),
+            None
+        )
+        .await
+        .status,
+        200
+    );
+    // Device tokens survive account token rotation (still bound to the account).
+    let listed = send_json(
+        &app,
+        "GET",
+        "/store/v1/me/devices",
+        Some(&third_token),
+        None,
+    )
+    .await;
+    assert_eq!(listed.status, 200);
+    assert_eq!(listed.json()["devices"].as_array().unwrap().len(), 2);
+    // `second_token` was revoked with dev-b; `rebound_token` is still valid at
+    // the data layer (it will be re-issued by the client when needed).
+    assert_ne!(second_token, rebound_token);
+}
+
+// ---------------------------------------------------------------------------
+// Stripe Checkout + webhook
+// ---------------------------------------------------------------------------
+
+const STRIPE_WEBHOOK_SECRET: &str = "whsec_test_0123456789abcdef";
+const STRIPE_SECRET_KEY: &str = "sk_test_mock_0123456789";
+
+#[derive(Clone)]
+struct StripeMock {
+    requests: Arc<Mutex<Vec<(HeaderMap, String)>>>,
+    fail: bool,
+}
+
+async fn stripe_create_session(
+    State(state): State<StripeMock>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    state
+        .requests
+        .lock()
+        .await
+        .push((headers, String::from_utf8_lossy(&body).to_string()));
+    if state.fail {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": {"message": "mock Stripe failure"}})),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "id": "cs_test_mock",
+            "url": "https://checkout.stripe.test/cs_test_mock"
+        })),
+    )
+}
+
+async fn spawn_stripe_mock(fail: bool) -> (String, StripeMock) {
+    let mock = StripeMock {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        fail,
+    };
+    let router = Router::new()
+        .route("/v1/checkout/sessions", post(stripe_create_session))
+        .with_state(mock.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}"), mock)
+}
+
+fn stripe_commerce(api_base: String) -> CommerceConfig {
+    CommerceConfig {
+        enabled: true,
+        currency: "USD".into(),
+        payment_provider: "stripe".into(),
+        stripe_secret_key: Some(STRIPE_SECRET_KEY.into()),
+        stripe_webhook_secret: Some(STRIPE_WEBHOOK_SECRET.into()),
+        checkout_success_url: Some("https://sydia.dev/store?order={order_id}".into()),
+        checkout_cancel_url: Some("https://sydia.dev/store?cancel={order_id}".into()),
+        stripe_api_base: Some(api_base),
+        ..Default::default()
+    }
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+fn stripe_signature(body: &str) -> String {
+    sydia_server::stripe::sign_webhook(STRIPE_WEBHOOK_SECRET, body.as_bytes(), now_unix())
+}
+
+fn stripe_event(
+    event_type: &str,
+    order_id: &str,
+    amount_cents: u64,
+    currency: &str,
+    payment_status: &str,
+    payment_intent: &str,
+) -> String {
+    json!({
+        "id": "evt_test_1",
+        "type": event_type,
+        "data": { "object": {
+            "id": "cs_test_mock",
+            "object": "checkout.session",
+            "payment_status": payment_status,
+            "amount_total": amount_cents,
+            "currency": currency,
+            "client_reference_id": order_id,
+            "payment_intent": payment_intent,
+            "metadata": { "order_id": order_id }
+        }}
+    })
+    .to_string()
+}
+
+async fn send_stripe_webhook(app: &Router, signature: Option<&str>, body: &str) -> Res {
+    let mut builder =
+        req("POST", "/store/v1/webhooks/stripe").header("content-type", "application/json");
+    if let Some(signature) = signature {
+        builder = builder.header("stripe-signature", signature);
+    }
+    send_read(app, builder.body(Body::from(body.to_string())).unwrap()).await
+}
+
+#[tokio::test]
+async fn stripe_checkout_and_webhook_end_to_end() {
+    let (api_base, mock) = spawn_stripe_mock(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path(), 16 * 1024 * 1024);
+    cfg.commerce = stripe_commerce(api_base);
+    let app = test_app_with(cfg, TEST_TOKEN);
+
+    let deb = make_deb("paidapp", "1.0.0", "iphoneos-arm64");
+    publish(&app, &deb).await;
+    let priced = send_json(
+        &app,
+        "PUT",
+        "/api/v1/repos/main/store/products/paidapp",
+        Some(TEST_TOKEN),
+        Some(json!({"price_cents": 299})),
+    )
+    .await;
+    assert_eq!(priced.status, 200);
+    // The store is configured for hosted checkout.
+    let meta = send_json(&app, "GET", "/store/v1/meta", None, None)
+        .await
+        .json();
+    assert_eq!(meta["payment_provider"], "stripe");
+    assert_eq!(meta["checkout_configured"], true);
+    assert_eq!(meta["webhook_configured"], true);
+    assert_eq!(meta["simulated_payments"], false);
+
+    let (account_id, token, _) = create_account_with_recovery(&app, "stripe-device").await;
+    let device_token = device_token_for(&app, &token, "stripe-device").await;
+    let order_res = send_json(
+        &app,
+        "POST",
+        "/store/v1/orders",
+        Some(&token),
+        Some(json!({"repo": "main", "product": "paidapp"})),
+    )
+    .await;
+    assert_eq!(order_res.status, 201, "{}", order_res.text());
+    let order = order_res.json()["order"].clone();
+    let order_id = order["id"].as_str().unwrap().to_string();
+    assert_eq!(order["status"], "pending");
+    assert_eq!(
+        order["checkout_url"],
+        "https://checkout.stripe.test/cs_test_mock"
+    );
+    assert_eq!(order["payment_provider"], "stripe");
+    assert!(
+        order.get("provider_session_id").is_none(),
+        "internal field hidden"
+    );
+    assert_eq!(order["account_id"], account_id.as_str());
+
+    // Verify the outbound Stripe API request.
+    let requests = mock.requests.lock().await.clone();
+    assert_eq!(requests.len(), 1);
+    let (headers, form_body) = &requests[0];
+    assert_eq!(
+        headers.get("authorization").unwrap().to_str().unwrap(),
+        format!("Bearer {STRIPE_SECRET_KEY}")
+    );
+    assert_eq!(
+        headers.get("idempotency-key").unwrap().to_str().unwrap(),
+        order_id
+    );
+    let form: std::collections::HashMap<String, String> =
+        form_urlencoded::parse(form_body.as_bytes())
+            .into_owned()
+            .collect();
+    assert_eq!(form.get("mode").unwrap(), "payment");
+    assert_eq!(form.get("client_reference_id").unwrap(), &order_id);
+    assert_eq!(
+        form.get("line_items[0][price_data][unit_amount]").unwrap(),
+        "299"
+    );
+    assert_eq!(
+        form.get("line_items[0][price_data][currency]").unwrap(),
+        "usd"
+    );
+    assert_eq!(form.get("line_items[0][quantity]").unwrap(), "1");
+    assert_eq!(form.get("metadata[order_id]").unwrap(), &order_id);
+    assert_eq!(form.get("metadata[repo]").unwrap(), "main");
+    assert_eq!(form.get("metadata[product]").unwrap(), "paidapp");
+    assert_eq!(
+        form.get("success_url").unwrap(),
+        &format!("https://sydia.dev/store?order={order_id}")
+    );
+    assert_eq!(
+        form.get("cancel_url").unwrap(),
+        &format!("https://sydia.dev/store?cancel={order_id}")
+    );
+
+    // Webhook signature and payload checks.
+    let event = stripe_event(
+        "checkout.session.completed",
+        &order_id,
+        299,
+        "usd",
+        "paid",
+        "pi_test_123",
+    );
+    assert_eq!(send_stripe_webhook(&app, None, &event).await.status, 401);
+    assert_eq!(
+        send_stripe_webhook(&app, Some("t=1,v1=deadbeef"), &event)
+            .await
+            .status,
+        401
+    );
+    // Valid signature but stale timestamp.
+    let stale = sydia_server::stripe::sign_webhook(
+        STRIPE_WEBHOOK_SECRET,
+        event.as_bytes(),
+        now_unix() - 600,
+    );
+    let stale_res = send_stripe_webhook(&app, Some(&stale), &event).await;
+    assert_eq!(stale_res.status, 401);
+    assert_eq!(stale_res.error_code(), "invalid_signature");
+    // Valid signature, wrong amount.
+    let underpay = stripe_event(
+        "checkout.session.completed",
+        &order_id,
+        100,
+        "usd",
+        "paid",
+        "pi_under",
+    );
+    let underpay_res =
+        send_stripe_webhook(&app, Some(&stripe_signature(&underpay)), &underpay).await;
+    assert_eq!(underpay_res.status, 422);
+    assert_eq!(underpay_res.error_code(), "amount_mismatch");
+    // Valid signature, wrong currency.
+    let wrong_currency = stripe_event(
+        "checkout.session.completed",
+        &order_id,
+        299,
+        "eur",
+        "paid",
+        "pi_eur",
+    );
+    let currency_res = send_stripe_webhook(
+        &app,
+        Some(&stripe_signature(&wrong_currency)),
+        &wrong_currency,
+    )
+    .await;
+    assert_eq!(currency_res.status, 422);
+    assert_eq!(currency_res.error_code(), "currency_mismatch");
+    // Unpaid sessions and unrelated events are acknowledged but ignored.
+    let unpaid = stripe_event(
+        "checkout.session.completed",
+        &order_id,
+        299,
+        "usd",
+        "unpaid",
+        "pi_unpaid",
+    );
+    let unpaid_res = send_stripe_webhook(&app, Some(&stripe_signature(&unpaid)), &unpaid).await;
+    assert_eq!(unpaid_res.status, 200);
+    assert_eq!(unpaid_res.json()["ignored"], true);
+    let other =
+        json!({"id": "evt_other", "type": "customer.created", "data": {"object": {"id": "cus_1"}}})
+            .to_string();
+    let other_res = send_stripe_webhook(&app, Some(&stripe_signature(&other)), &other).await;
+    assert_eq!(other_res.status, 200);
+    assert_eq!(other_res.json()["ignored"], true);
+    // Unknown order is acknowledged so Stripe does not retry forever.
+    let unknown = stripe_event(
+        "checkout.session.completed",
+        "ord_does_not_exist",
+        299,
+        "usd",
+        "paid",
+        "pi_unknown",
+    );
+    let unknown_res = send_stripe_webhook(&app, Some(&stripe_signature(&unknown)), &unknown).await;
+    assert_eq!(unknown_res.status, 200);
+    assert_eq!(unknown_res.json()["ignored"], true);
+    assert_eq!(unknown_res.json()["reason"], "unknown_order");
+    // Order is still pending after rejected/ignored events.
+    let still_pending = send_json(
+        &app,
+        "GET",
+        &format!("/store/v1/orders/{order_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(still_pending.json()["order"]["status"], "pending");
+
+    // Valid payment completes the order and issues the entitlement.
+    let paid = send_stripe_webhook(&app, Some(&stripe_signature(&event)), &event).await;
+    assert_eq!(paid.status, 200, "{}", paid.text());
+    let body = paid.json();
+    assert_eq!(body["order"]["status"], "paid");
+    assert_eq!(body["order"]["provider_txn_id"], "pi_test_123");
+    assert_eq!(body["order"]["simulated"], false);
+    assert_eq!(body["entitlement"]["product"], "paidapp");
+    let receipt = body["entitlement"]["receipt"].clone();
+    let parsed: sydia_server::commerce::Receipt = serde_json::from_value(receipt).unwrap();
+    let public_key = meta["receipt_public_key"].as_str().unwrap();
+    assert!(Commerce::verify_receipt(&parsed, public_key));
+
+    // Replaying the event is idempotent (same entitlement, no duplicate).
+    let replay = send_stripe_webhook(&app, Some(&stripe_signature(&event)), &event).await;
+    assert_eq!(replay.status, 200);
+    assert_eq!(
+        replay.json()["entitlement"]["order_id"],
+        body["entitlement"]["order_id"]
+    );
+    let entitlements = send_json(&app, "GET", "/store/v1/me/entitlements", Some(&token), None)
+        .await
+        .json();
+    assert_eq!(entitlements["entitlements"].as_array().unwrap().len(), 1);
+
+    // Licensed download works with the bound device token.
+    let download = send_read(
+        &app,
+        req(
+            "GET",
+            "/store/v1/download/main/paidapp/1.0.0/iphoneos-arm64",
+        )
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-sydia-device-token", &device_token)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(download.status, 200);
+    assert_eq!(download.body, deb);
+}
+
+#[tokio::test]
+async fn stripe_checkout_failure_leaves_no_pending_order() {
+    let (api_base, _mock) = spawn_stripe_mock(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path(), 16 * 1024 * 1024);
+    cfg.commerce = stripe_commerce(api_base);
+    let app = test_app_with(cfg, TEST_TOKEN);
+    publish(&app, &make_deb("paidapp", "1.0.0", "iphoneos-arm64")).await;
+    let priced = send_json(
+        &app,
+        "PUT",
+        "/api/v1/repos/main/store/products/paidapp",
+        Some(TEST_TOKEN),
+        Some(json!({"price_cents": 499})),
+    )
+    .await;
+    assert_eq!(priced.status, 200);
+    let (_, token, _) = create_account_with_recovery(&app, "stripe-fail-device").await;
+    let order_res = send_json(
+        &app,
+        "POST",
+        "/store/v1/orders",
+        Some(&token),
+        Some(json!({"repo": "main", "product": "paidapp"})),
+    )
+    .await;
+    assert_eq!(order_res.status, 502);
+    assert_eq!(order_res.error_code(), "payment_provider_error");
+    assert_hardened(&order_res);
+    // No dead pending order is left behind, and a retry can try again.
+    let orders = send_json(
+        &app,
+        "GET",
+        "/api/v1/repos/main/store/orders",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(orders.status, 200);
+    assert_eq!(orders.json()["orders"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn config_validates_stripe_and_device_policy() {
+    let base = r#"
+data_dir = "/tmp/sydia-commerce-config"
+[[repos]]
+name = "main"
+suites = ["stable"]
+components = ["main"]
+architectures = ["iphoneos-arm64"]
+"#;
+    let stripe_ok = format!(
+        "{base}\n[commerce]\nenabled = true\npayment_provider = \"stripe\"\nstripe_secret_key = \"{}\"\nstripe_webhook_secret = \"{}\"\ncheckout_success_url = \"https://sydia.dev/store?order={{order_id}}\"\ncheckout_cancel_url = \"https://sydia.dev/store\"\nmax_devices_per_account = 3\n",
+        "s".repeat(24),
+        "w".repeat(24)
+    );
+    let cfg = Config::from_toml_str(&stripe_ok).unwrap();
+    assert_eq!(cfg.commerce.payment_provider, "stripe");
+    assert_eq!(cfg.commerce.max_devices_per_account, 3);
+    assert!(cfg.commerce.require_device_for_download);
+    // Stripe with only loopback URLs/api base is accepted (tests / local).
+    let stripe_local = stripe_ok
+        .replace(
+            "https://sydia.dev/store?order={order_id}",
+            "http://127.0.0.1:9000/ok",
+        )
+        .replace("https://sydia.dev/store", "http://localhost:9000/cancel")
+        + "stripe_api_base = \"http://127.0.0.1:9001\"\n";
+    assert!(Config::from_toml_str(&stripe_local).is_ok());
+
+    for bad in [
+        // Unknown provider.
+        format!("{base}\n[commerce]\nenabled = true\npayment_provider = \"paypal\"\nallow_simulated_payments = true\n"),
+        // Stripe missing secret key / webhook secret / redirect URLs.
+        format!("{base}\n[commerce]\nenabled = true\npayment_provider = \"stripe\"\n"),
+        format!("{base}\n[commerce]\nenabled = true\npayment_provider = \"stripe\"\nstripe_secret_key = \"sk_test_1234567890\"\n"),
+        stripe_ok.replace(
+            "https://sydia.dev/store?order={order_id}",
+            "http://example.com/ok",
+        ),
+        // Device limit bounds and bad device policy.
+        format!("{base}\n[commerce]\nenabled = true\nallow_simulated_payments = true\nmax_devices_per_account = 0\n"),
+        format!("{base}\n[commerce]\nenabled = true\nallow_simulated_payments = true\nmax_devices_per_account = 51\n"),
+        // Non-loopback http API base.
+        format!("{stripe_ok}stripe_api_base = \"http://api.example.com\"\n"),
+    ] {
+        assert!(
+            Config::from_toml_str(&bad).is_err(),
+            "expected rejection:\n{bad}"
+        );
+    }
 }

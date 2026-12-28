@@ -22,6 +22,7 @@
 
 use crate::config::{CommerceConfig, DEFAULT_CURRENCY};
 use crate::deb;
+use crate::stripe::{StripeSettings, STRIPE_API_BASE};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -50,6 +51,8 @@ pub enum CommerceError {
     NotFound,
     AlreadyOwned,
     AmountMismatch,
+    DeviceRequired,
+    DeviceLimitReached,
     Invalid(&'static str),
     Io(String),
 }
@@ -62,6 +65,8 @@ impl std::fmt::Display for CommerceError {
             CommerceError::NotFound => f.write_str("not found"),
             CommerceError::AlreadyOwned => f.write_str("already owned"),
             CommerceError::AmountMismatch => f.write_str("amount mismatch"),
+            CommerceError::DeviceRequired => f.write_str("device binding required"),
+            CommerceError::DeviceLimitReached => f.write_str("device limit reached"),
             CommerceError::Invalid(m) => f.write_str(m),
             CommerceError::Io(e) => write!(f, "storage error: {e}"),
         }
@@ -75,6 +80,9 @@ pub struct Account {
     pub id: String,
     pub token_sha256: String,
     pub created_at: DateTime<Utc>,
+    /// SHA-256 of the single-use recovery key shown once at account creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +115,36 @@ pub struct Order {
     pub provider_txn_id: Option<String>,
     #[serde(default)]
     pub simulated: bool,
+    /// Hosted checkout URL returned when `payment_provider = "stripe"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_url: Option<String>,
+    /// Payment provider that owns this order (`webhook` or `stripe`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_provider: Option<String>,
+    /// Provider session id (Stripe Checkout Session `cs_…`), never shown to
+    /// clients.
+    #[serde(default, skip_serializing)]
+    pub provider_session_id: Option<String>,
+}
+
+/// A device bound to an account (App-Store-style download authorization).
+/// `token_sha256` is never serialized: API responses only expose metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountDevice {
+    pub device_id: String,
+    pub account_id: String,
+    #[serde(skip_serializing)]
+    pub token_sha256: String,
+    pub name: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccountDeviceCredentials {
+    pub device_id: String,
+    pub device_token: String,
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -163,6 +201,8 @@ pub struct PushMessage {
 pub struct AccountCredentials {
     pub account_id: String,
     pub account_token: String,
+    /// Single-use recovery key, shown once at account creation or rotation.
+    pub recovery_key: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -179,6 +219,8 @@ struct State {
     entitlements: Vec<Entitlement>,
     products: BTreeMap<String, BTreeMap<String, Product>>,
     devices: BTreeMap<String, PushDevice>,
+    #[serde(default)]
+    bound_devices: BTreeMap<String, AccountDevice>,
     messages: VecDeque<PushMessage>,
     next_seq: u64,
 }
@@ -186,8 +228,12 @@ struct State {
 pub struct Commerce {
     enabled: bool,
     currency: String,
+    payment_provider: String,
     allow_simulated: bool,
     webhook_secret: Option<String>,
+    stripe: Option<StripeSettings>,
+    max_devices_per_account: usize,
+    require_device_for_download: bool,
     state_path: PathBuf,
     state: Mutex<State>,
     signing_key: SigningKey,
@@ -206,6 +252,41 @@ fn hash_token(token: &str) -> String {
 
 fn ct_eq_str(a: &str, b: &str) -> bool {
     a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+fn read_optional_secret(
+    inline: &Option<String>,
+    file: &Option<PathBuf>,
+    what: &str,
+    min_len: usize,
+) -> Result<Option<String>, CommerceError> {
+    let value = match inline {
+        Some(value) => value.clone(),
+        None => match file {
+            Some(path) => {
+                let text = fs::read_to_string(path)
+                    .map_err(|e| CommerceError::Io(format!("{what} file: {e}")))?;
+                text.trim().to_string()
+            }
+            None => return Ok(None),
+        },
+    };
+    if value.len() < min_len {
+        return Err(CommerceError::Io(format!(
+            "{what} must contain at least {min_len} characters"
+        )));
+    }
+    Ok(Some(value))
+}
+
+fn valid_client_device_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.len() >= 4
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), CommerceError> {
@@ -264,8 +345,12 @@ impl Commerce {
             return Ok(Commerce {
                 enabled: false,
                 currency: DEFAULT_CURRENCY.to_string(),
+                payment_provider: "webhook".to_string(),
                 allow_simulated: false,
                 webhook_secret: None,
+                stripe: None,
+                max_devices_per_account: config.max_devices_per_account,
+                require_device_for_download: config.require_device_for_download,
                 state_path: PathBuf::new(),
                 state: Mutex::new(State::default()),
                 signing_key: SigningKey::from_bytes(&bytes),
@@ -292,30 +377,56 @@ impl Commerce {
             key
         };
 
-        let webhook_secret = match &config.payment_webhook_secret {
-            Some(secret) => Some(secret.clone()),
-            None => match &config.payment_webhook_secret_file {
-                Some(path) => {
-                    let text = fs::read_to_string(path).map_err(|e| {
-                        CommerceError::Io(format!("payment webhook secret file: {e}"))
-                    })?;
-                    let secret = text.trim().to_string();
-                    if secret.len() < 32 {
-                        return Err(CommerceError::Io(
-                            "payment webhook secret file must contain at least 32 characters"
-                                .into(),
-                        ));
-                    }
-                    Some(secret)
-                }
-                None if config.allow_simulated_payments => None,
-                None => {
-                    return Err(CommerceError::Io(
-                        "no payment webhook secret configured".into(),
-                    ))
-                }
-            },
+        let webhook_secret = read_optional_secret(
+            &config.payment_webhook_secret,
+            &config.payment_webhook_secret_file,
+            "payment webhook secret",
+            32,
+        )?;
+        let stripe = if config.payment_provider == "stripe" {
+            let secret_key = read_optional_secret(
+                &config.stripe_secret_key,
+                &config.stripe_secret_key_file,
+                "Stripe secret key",
+                16,
+            )?
+            .ok_or_else(|| CommerceError::Io("no Stripe secret key configured".into()))?;
+            let webhook_secret = read_optional_secret(
+                &config.stripe_webhook_secret,
+                &config.stripe_webhook_secret_file,
+                "Stripe webhook secret",
+                16,
+            )?
+            .ok_or_else(|| CommerceError::Io("no Stripe webhook secret configured".into()))?;
+            let success_url = config
+                .checkout_success_url
+                .clone()
+                .ok_or_else(|| CommerceError::Io("no checkout_success_url configured".into()))?;
+            let cancel_url = config
+                .checkout_cancel_url
+                .clone()
+                .ok_or_else(|| CommerceError::Io("no checkout_cancel_url configured".into()))?;
+            Some(StripeSettings {
+                secret_key,
+                webhook_secret,
+                success_url,
+                cancel_url,
+                api_base: config
+                    .stripe_api_base
+                    .clone()
+                    .unwrap_or_else(|| STRIPE_API_BASE.to_string()),
+            })
+        } else {
+            None
         };
+        if config.payment_provider == "webhook"
+            && webhook_secret.is_none()
+            && !config.allow_simulated_payments
+        {
+            return Err(CommerceError::Io(
+                "no payment webhook secret configured".into(),
+            ));
+        }
 
         let state_path = dir.join("state.json");
         let state: State = if state_path.is_file() {
@@ -329,8 +440,12 @@ impl Commerce {
         Ok(Commerce {
             enabled: true,
             currency: config.currency.clone(),
+            payment_provider: config.payment_provider.clone(),
             allow_simulated: config.allow_simulated_payments,
             webhook_secret,
+            stripe,
+            max_devices_per_account: config.max_devices_per_account,
+            require_device_for_download: config.require_device_for_download,
             state_path,
             state: Mutex::new(state),
             signing_key,
@@ -347,6 +462,27 @@ impl Commerce {
 
     pub fn allow_simulated_payments(&self) -> bool {
         self.allow_simulated
+    }
+
+    pub fn payment_provider(&self) -> &str {
+        &self.payment_provider
+    }
+
+    pub fn stripe_settings(&self) -> Option<&StripeSettings> {
+        self.stripe.as_ref()
+    }
+
+    /// True when the server can send buyers to a hosted checkout page.
+    pub fn checkout_configured(&self) -> bool {
+        self.stripe.is_some()
+    }
+
+    pub fn require_device_for_download(&self) -> bool {
+        self.require_device_for_download
+    }
+
+    pub fn max_devices_per_account(&self) -> usize {
+        self.max_devices_per_account
     }
 
     pub fn verifying_key_base64(&self) -> String {
@@ -376,10 +512,12 @@ impl Commerce {
     pub fn create_account(&self) -> Result<AccountCredentials, CommerceError> {
         self.require_enabled()?;
         let token = random_hex(32);
+        let recovery_key = format!("rec_{}", random_hex(24));
         let account = Account {
             id: format!("acc_{}", random_hex(12)),
             token_sha256: hash_token(&token),
             created_at: Utc::now(),
+            recovery_sha256: Some(hash_token(&recovery_key)),
         };
         let mut state = self.lock();
         state.accounts.insert(account.id.clone(), account.clone());
@@ -387,6 +525,45 @@ impl Commerce {
         Ok(AccountCredentials {
             account_id: account.id,
             account_token: token,
+            recovery_key,
+        })
+    }
+
+    /// Restore an account on a new device using its recovery key. Rotates both
+    /// the account bearer token (invalidating the old one) and the recovery key
+    /// (single use).
+    pub fn recover_account(&self, recovery_key: &str) -> Result<AccountCredentials, CommerceError> {
+        self.require_enabled()?;
+        let key = recovery_key.trim();
+        if key.len() < 16 || key.len() > 256 {
+            return Err(CommerceError::Unauthorized);
+        }
+        let digest = hash_token(key);
+        let mut state = self.lock();
+        let account_id = state
+            .accounts
+            .values()
+            .find(|account| {
+                account
+                    .recovery_sha256
+                    .as_deref()
+                    .is_some_and(|stored| ct_eq_str(stored, &digest))
+            })
+            .map(|account| account.id.clone())
+            .ok_or(CommerceError::Unauthorized)?;
+        let new_token = random_hex(32);
+        let new_recovery = format!("rec_{}", random_hex(24));
+        let account = state
+            .accounts
+            .get_mut(&account_id)
+            .ok_or(CommerceError::Unauthorized)?;
+        account.token_sha256 = hash_token(&new_token);
+        account.recovery_sha256 = Some(hash_token(&new_recovery));
+        self.save(&state)?;
+        Ok(AccountCredentials {
+            account_id,
+            account_token: new_token,
+            recovery_key: new_recovery,
         })
     }
 
@@ -526,6 +703,9 @@ impl Commerce {
             paid_at: None,
             provider_txn_id: None,
             simulated: false,
+            checkout_url: None,
+            payment_provider: None,
+            provider_session_id: None,
         };
         state.orders.insert(order.id.clone(), order.clone());
         self.save(&state)?;
@@ -539,6 +719,201 @@ impl Commerce {
             Some(order) if order.account_id == account_id => Ok(order.clone()),
             _ => Err(CommerceError::NotFound),
         }
+    }
+
+    /// Internal lookup used by payment webhooks (no account scope).
+    pub fn order_by_id(&self, order_id: &str) -> Option<Order> {
+        if !self.enabled {
+            return None;
+        }
+        self.lock().orders.get(order_id).cloned()
+    }
+
+    /// Attach a hosted checkout session to a pending order.
+    pub fn set_order_checkout(
+        &self,
+        order_id: &str,
+        provider: &str,
+        session_id: &str,
+        checkout_url: &str,
+    ) -> Result<Order, CommerceError> {
+        self.require_enabled()?;
+        let mut state = self.lock();
+        let Some(order) = state.orders.get_mut(order_id) else {
+            return Err(CommerceError::NotFound);
+        };
+        if order.status != OrderStatus::Pending {
+            return Ok(order.clone());
+        }
+        order.payment_provider = Some(provider.chars().take(32).collect());
+        order.provider_session_id = Some(session_id.chars().take(255).collect());
+        order.checkout_url = Some(checkout_url.chars().take(2048).collect());
+        let updated = order.clone();
+        self.save(&state)?;
+        Ok(updated)
+    }
+
+    /// Remove an unpaid order when starting checkout failed, so no dead order
+    /// is left behind.
+    pub fn discard_pending_order(&self, order_id: &str) -> Result<bool, CommerceError> {
+        self.require_enabled()?;
+        let mut state = self.lock();
+        let removable = state
+            .orders
+            .get(order_id)
+            .is_some_and(|order| order.status == OrderStatus::Pending);
+        if removable {
+            state.orders.remove(order_id);
+            self.save(&state)?;
+        }
+        Ok(removable)
+    }
+
+    // MARK: - Account-bound devices (download authorization)
+
+    /// Bind (or re-bind) a client device to an account. Re-binding an existing
+    /// device id rotates its token without consuming another slot; new devices
+    /// are rejected with [`CommerceError::DeviceLimitReached`] once
+    /// `max_devices_per_account` is reached.
+    pub fn register_account_device(
+        &self,
+        account_id: &str,
+        client_device_id: &str,
+        name: Option<String>,
+    ) -> Result<AccountDeviceCredentials, CommerceError> {
+        self.require_enabled()?;
+        if !valid_client_device_id(client_device_id) {
+            return Err(CommerceError::Invalid("invalid device id"));
+        }
+        let name = match name {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.len() > 64 || trimmed.chars().any(|c| c.is_control()) {
+                    return Err(CommerceError::Invalid("invalid device name"));
+                }
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
+        let mut state = self.lock();
+        if !state.accounts.contains_key(account_id) {
+            return Err(CommerceError::Unauthorized);
+        }
+        let key = format!("{account_id}\u{1f}{client_device_id}");
+        let now = Utc::now();
+        let token = random_hex(32);
+        if let Some(existing) = state.bound_devices.get_mut(&key) {
+            existing.token_sha256 = hash_token(&token);
+            if name.is_some() {
+                existing.name = name.clone();
+            }
+            existing.last_seen_at = now;
+            let device = existing.clone();
+            self.save(&state)?;
+            return Ok(AccountDeviceCredentials {
+                device_id: device.device_id,
+                device_token: token,
+                name: device.name,
+            });
+        }
+        let count = state
+            .bound_devices
+            .values()
+            .filter(|device| device.account_id == account_id)
+            .count();
+        if count >= self.max_devices_per_account {
+            return Err(CommerceError::DeviceLimitReached);
+        }
+        let device = AccountDevice {
+            device_id: client_device_id.to_string(),
+            account_id: account_id.to_string(),
+            token_sha256: hash_token(&token),
+            name: name.clone(),
+            created_at: now,
+            last_seen_at: now,
+        };
+        state.bound_devices.insert(key, device);
+        self.save(&state)?;
+        Ok(AccountDeviceCredentials {
+            device_id: client_device_id.to_string(),
+            device_token: token,
+            name,
+        })
+    }
+
+    /// Devices bound to an account (metadata only; no token digests exposed).
+    pub fn account_devices(&self, account_id: &str) -> Vec<AccountDevice> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.lock()
+            .bound_devices
+            .values()
+            .filter(|device| device.account_id == account_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Remove one bound device from an account.
+    pub fn remove_account_device(
+        &self,
+        account_id: &str,
+        device_id: &str,
+    ) -> Result<bool, CommerceError> {
+        self.require_enabled()?;
+        let key = format!("{account_id}\u{1f}{device_id}");
+        let mut state = self.lock();
+        let removed = state.bound_devices.remove(&key).is_some();
+        if removed {
+            self.save(&state)?;
+        }
+        Ok(removed)
+    }
+
+    /// Authenticate a device token bound to `account_id` (constant-time).
+    pub fn authenticate_account_device(
+        &self,
+        account_id: &str,
+        token: &str,
+    ) -> Result<String, CommerceError> {
+        self.require_enabled()?;
+        if token.is_empty() || token.len() > 256 {
+            return Err(CommerceError::Unauthorized);
+        }
+        let digest = hash_token(token);
+        let state = self.lock();
+        for device in state
+            .bound_devices
+            .values()
+            .filter(|device| device.account_id == account_id)
+        {
+            if ct_eq_str(&device.token_sha256, &digest) {
+                return Ok(device.device_id.clone());
+            }
+        }
+        Err(CommerceError::Unauthorized)
+    }
+
+    /// Verify the download device header for an account that owns `repo/name`.
+    /// Returns `Ok(())` when device binding is disabled, or when the presented
+    /// device token belongs to the account.
+    pub fn authorize_download_device(
+        &self,
+        account_id: &str,
+        device_token: Option<&str>,
+    ) -> Result<(), CommerceError> {
+        if !self.require_device_for_download {
+            return Ok(());
+        }
+        let Some(token) = device_token.filter(|t| !t.trim().is_empty()) else {
+            return Err(CommerceError::DeviceRequired);
+        };
+        self.authenticate_account_device(account_id, token.trim())?;
+        Ok(())
     }
 
     pub fn orders_for_account(&self, account_id: &str) -> Vec<Order> {
@@ -708,7 +1083,7 @@ impl Commerce {
     }
 
     pub fn webhook_configured(&self) -> bool {
-        self.webhook_secret.is_some()
+        self.webhook_secret.is_some() || self.stripe.is_some()
     }
 
     // MARK: - Push devices & messages

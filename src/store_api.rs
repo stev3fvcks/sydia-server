@@ -7,10 +7,14 @@
 //! * Public endpoints live under `/store/v1/...`; account and device endpoints
 //!   authenticate with the account / push bearer token issued by the server.
 
-use crate::commerce::{CommerceError, Order, Product};
+use crate::commerce::{CommerceError, Order, OrderStatus, Product};
 use crate::error::ApiError;
 use crate::server::parse_bearer_token;
 use crate::state::AppState;
+use crate::stripe::{
+    create_checkout_session, parse_event, verify_webhook_signature, CheckoutRequest, StripeEvent,
+    WEBHOOK_TOLERANCE_SECONDS,
+};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -37,6 +41,16 @@ fn commerce_error(error: CommerceError) -> ApiError {
             StatusCode::CONFLICT,
             "already_owned",
             "You already own this package",
+        ),
+        CommerceError::DeviceRequired => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "device_required",
+            "Bind this device to your account before downloading",
+        ),
+        CommerceError::DeviceLimitReached => ApiError::new(
+            StatusCode::CONFLICT,
+            "device_limit_reached",
+            "This account has reached its device limit",
         ),
         CommerceError::AmountMismatch => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -96,6 +110,60 @@ fn ensure_repo(state: &AppState, repo: &str) -> Result<(), ApiError> {
     }
 }
 
+/// Enrich a priced product with the latest published package metadata (title,
+/// synopsis, version, architecture, size, sha256, dependencies). Paid packages
+/// are excluded from the public APT index, so the store catalog is how clients
+/// discover them.
+fn product_view(state: &AppState, product: &Product) -> Value {
+    let mut value = serde_json::to_value(product).unwrap_or_else(|_| json!({}));
+    let Some(runtime) = state.store().repo(&product.repo) else {
+        return value;
+    };
+    let Some(meta) = runtime
+        .list_packages()
+        .into_iter()
+        .find(|meta| meta.name == product.name)
+    else {
+        return value;
+    };
+    let summary = meta.summary();
+    let title = crate::deb822::field_first_line(&meta.fields, "Name")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&meta.name)
+        .to_string();
+    value["title"] = json!(title);
+    value["synopsis"] = json!(summary.description);
+    value["version"] = json!(meta.version);
+    value["architecture"] = json!(meta.architecture);
+    value["section"] = json!(summary.section);
+    value["size_bytes"] = json!(meta.size);
+    value["installed_size_kib"] = json!(meta.installed_size);
+    value["sha256"] = json!(meta.sha256);
+    value["depends"] = json!(meta.depends);
+    value
+}
+
+fn product_title(state: &AppState, repo: &str, name: &str) -> String {
+    state
+        .store()
+        .repo(repo)
+        .and_then(|runtime| {
+            runtime
+                .list_packages()
+                .into_iter()
+                .find(|meta| meta.name == name)
+                .map(|meta| {
+                    crate::deb822::field_first_line(&meta.fields, "Name")
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or(&meta.name)
+                        .to_string()
+                })
+        })
+        .unwrap_or_else(|| name.to_string())
+}
+
 /// Persist the paid-package name list for `repo` and rebuild its public
 /// indexes so paid packages disappear from / reappear in `Packages*`.
 async fn sync_paid_names(state: &AppState, repo: &str) -> Result<Vec<String>, ApiError> {
@@ -153,6 +221,10 @@ pub async fn list_products_admin(
         return Err(commerce_error(CommerceError::Disabled));
     }
     let products = state.commerce().list_products(&repo);
+    let products: Vec<Value> = products
+        .iter()
+        .map(|product| product_view(&state, product))
+        .collect();
     Ok(Json(json!({ "repo": repo, "products": products })))
 }
 
@@ -176,7 +248,9 @@ pub async fn set_product(
         .set_product(&repo, &name, parsed.price_cents)
         .map_err(commerce_error)?;
     let indexes = sync_paid_names(&state, &repo).await?;
-    Ok(Json(json!({ "product": product, "indexes": indexes })))
+    Ok(Json(
+        json!({ "product": product_view(&state, &product), "indexes": indexes }),
+    ))
 }
 
 /// `DELETE /api/v1/repos/{repo}/store/products/{name}`
@@ -258,6 +332,10 @@ pub async fn store_meta(State(state): State<AppState>) -> Json<Value> {
         "receipt_public_key": commerce.verifying_key_base64(),
         "simulated_payments": commerce.allow_simulated_payments(),
         "webhook_configured": commerce.webhook_configured(),
+        "payment_provider": commerce.payment_provider(),
+        "checkout_configured": commerce.checkout_configured(),
+        "device_binding_required": commerce.require_device_for_download(),
+        "max_devices_per_account": commerce.max_devices_per_account(),
     }))
 }
 
@@ -270,8 +348,30 @@ pub async fn public_products(
     if !state.commerce().enabled() {
         return Err(commerce_error(CommerceError::Disabled));
     }
-    let products = state.commerce().list_products(&repo);
+    let products: Vec<Value> = state
+        .commerce()
+        .list_products(&repo)
+        .iter()
+        .map(|product| product_view(&state, product))
+        .collect();
     Ok(Json(json!({ "repo": repo, "products": products })))
+}
+
+/// `GET /store/v1/products` — public paid catalog across every configured
+/// repository. Each product carries its `repo` plus latest package metadata.
+pub async fn all_public_products(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let commerce = state.commerce();
+    if !commerce.enabled() {
+        return Err(commerce_error(CommerceError::Disabled));
+    }
+    let mut products = Vec::new();
+    for runtime in state.store().repos() {
+        let repo = &runtime.config().name;
+        for product in commerce.list_products(repo) {
+            products.push(product_view(&state, &product));
+        }
+    }
+    Ok(Json(json!({ "products": products })))
 }
 
 /// `POST /store/v1/accounts` — create an anonymous account. The token is
@@ -279,6 +379,88 @@ pub async fn public_products(
 pub async fn create_account(State(state): State<AppState>) -> Result<Response, ApiError> {
     let credentials = state.commerce().create_account().map_err(commerce_error)?;
     Ok((StatusCode::CREATED, Json(credentials)).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoverAccountBody {
+    recovery_key: String,
+}
+
+/// `POST /store/v1/accounts/recover` — rotate an account's bearer token using
+/// its single-use recovery key. Returns a new token and a new recovery key.
+pub async fn recover_account(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let parsed: RecoverAccountBody = parse_json(&body)?;
+    let credentials = state
+        .commerce()
+        .recover_account(&parsed.recovery_key)
+        .map_err(commerce_error)?;
+    Ok(Json(
+        serde_json::to_value(credentials).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Account-bound devices (download authorization)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindDeviceBody {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// `POST /store/v1/me/devices` — bind (or re-bind) this device to the account.
+/// Returns a device token shown once; paid downloads require it in
+/// `X-Sydia-Device-Token` when device binding is enabled.
+pub async fn bind_account_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let account_id = authenticate_account(&state, &headers)?;
+    let parsed: BindDeviceBody = parse_json(&body)?;
+    let credentials = state
+        .commerce()
+        .register_account_device(&account_id, &parsed.id, parsed.name)
+        .map_err(commerce_error)?;
+    Ok((StatusCode::CREATED, Json(credentials)).into_response())
+}
+
+/// `GET /store/v1/me/devices`
+pub async fn list_account_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let account_id = authenticate_account(&state, &headers)?;
+    let devices = state.commerce().account_devices(&account_id);
+    Ok(Json(json!({
+        "account_id": account_id,
+        "max_devices": state.commerce().max_devices_per_account(),
+        "devices": devices,
+    })))
+}
+
+/// `DELETE /store/v1/me/devices/{device_id}`
+pub async fn remove_account_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let account_id = authenticate_account(&state, &headers)?;
+    let removed = state
+        .commerce()
+        .remove_account_device(&account_id, &device_id)
+        .map_err(commerce_error)?;
+    if !removed {
+        return Err(ApiError::not_found());
+    }
+    Ok(Json(json!({ "deleted": true })))
 }
 
 /// `GET /store/v1/me/entitlements`
@@ -309,10 +491,39 @@ pub async fn create_order(
 ) -> Result<Response, ApiError> {
     let account_id = authenticate_account(&state, &headers)?;
     let parsed: CreateOrderBody = parse_json(&body)?;
-    let order = state
-        .commerce()
+    let commerce = state.commerce();
+    let order = commerce
         .create_order(&account_id, &parsed.repo, &parsed.product)
         .map_err(commerce_error)?;
+    if let Some(settings) = commerce.stripe_settings() {
+        let title = product_title(&state, &order.repo, &order.product);
+        let request = CheckoutRequest {
+            order_id: &order.id,
+            account_id: &order.account_id,
+            repo: &order.repo,
+            product: &order.product,
+            product_title: &title,
+            amount_cents: order.amount_cents,
+            currency: &order.currency,
+        };
+        match create_checkout_session(settings, &request).await {
+            Ok(session) => {
+                let order = commerce
+                    .set_order_checkout(&order.id, "stripe", &session.id, &session.url)
+                    .map_err(commerce_error)?;
+                return Ok((StatusCode::CREATED, Json(json!({ "order": order }))).into_response());
+            }
+            Err(detail) => {
+                tracing::error!(order = %order.id, error = %detail, "Stripe checkout session creation failed");
+                let _ = commerce.discard_pending_order(&order.id);
+                return Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "payment_provider_error",
+                    "Could not start checkout",
+                ));
+            }
+        }
+    }
     Ok((StatusCode::CREATED, Json(json!({ "order": order }))).into_response())
 }
 
@@ -349,6 +560,7 @@ pub async fn simulate_pay(
         .commerce()
         .order(&account_id, &id)
         .map_err(commerce_error)?;
+    let was_paid = order.status == OrderStatus::Paid;
     let (order, entitlement) = state
         .commerce()
         .mark_paid(
@@ -358,7 +570,9 @@ pub async fn simulate_pay(
             true,
         )
         .map_err(commerce_error)?;
-    emit_paid_events(&state, &order.repo, &order, &entitlement);
+    if !was_paid {
+        emit_paid_events(&state, &order.repo, &order, &entitlement);
+    }
     Ok(Json(json!({ "order": order, "entitlement": entitlement })))
 }
 
@@ -410,6 +624,9 @@ pub async fn payment_webhook(
         ));
     }
     let parsed: PaymentWebhookBody = parse_json(&body)?;
+    let was_paid = commerce
+        .order_by_id(&parsed.order_id)
+        .is_some_and(|order| order.status == OrderStatus::Paid);
     let (order, entitlement) = commerce
         .mark_paid(
             &parsed.order_id,
@@ -418,7 +635,89 @@ pub async fn payment_webhook(
             false,
         )
         .map_err(commerce_error)?;
-    emit_paid_events(&state, &order.repo, &order, &entitlement);
+    if !was_paid {
+        emit_paid_events(&state, &order.repo, &order, &entitlement);
+    }
+    Ok(Json(json!({ "order": order, "entitlement": entitlement })))
+}
+
+/// `POST /store/v1/webhooks/stripe` — Stripe webhook endpoint used when
+/// `commerce.payment_provider = "stripe"`. Verifies `Stripe-Signature`
+/// (HMAC-SHA256 over `"{t}.{raw_body}"`, 300 s tolerance) and completes the
+/// order on `checkout.session.completed` / `async_payment_succeeded` when
+/// `payment_status == "paid"`.
+pub async fn stripe_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let commerce = state.commerce();
+    if !commerce.enabled() {
+        return Err(commerce_error(CommerceError::Disabled));
+    }
+    let Some(settings) = commerce.stripe_settings() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "stripe_unconfigured",
+            "Stripe payments are not configured",
+        ));
+    };
+    let signature = headers
+        .get("stripe-signature")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let now = chrono::Utc::now().timestamp();
+    if !verify_webhook_signature(
+        &settings.webhook_secret,
+        signature,
+        &body,
+        now,
+        WEBHOOK_TOLERANCE_SECONDS,
+    ) {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_signature",
+            "Invalid webhook signature",
+        ));
+    }
+    let event = parse_event(&body).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Malformed Stripe event",
+        )
+    })?;
+    let StripeEvent::CheckoutPaid {
+        order_id,
+        provider_txn_id,
+        amount_cents,
+        currency,
+    } = event
+    else {
+        return Ok(Json(json!({ "received": true, "ignored": true })));
+    };
+    let Some(order) = commerce.order_by_id(&order_id) else {
+        tracing::warn!(order = %order_id, "Stripe webhook references an unknown order");
+        return Ok(Json(json!({
+            "received": true,
+            "ignored": true,
+            "reason": "unknown_order",
+        })));
+    };
+    if order.currency != currency {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "currency_mismatch",
+            "Payment currency does not match the order",
+        ));
+    }
+    let was_paid = order.status == OrderStatus::Paid;
+    let (order, entitlement) = commerce
+        .mark_paid(&order_id, Some(provider_txn_id), Some(amount_cents), false)
+        .map_err(commerce_error)?;
+    if !was_paid {
+        emit_paid_events(&state, &order.repo, &order, &entitlement);
+    }
     Ok(Json(json!({ "order": order, "entitlement": entitlement })))
 }
 
@@ -448,6 +747,12 @@ pub async fn download_paid(
             "Purchase required to download this package",
         ));
     }
+    let device_token = headers
+        .get("x-sydia-device-token")
+        .and_then(|value| value.to_str().ok());
+    commerce
+        .authorize_download_device(&account_id, device_token)
+        .map_err(commerce_error)?;
     let runtime = state.store().repo(&repo).ok_or_else(ApiError::not_found)?;
     let meta = runtime
         .list_packages()

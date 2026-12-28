@@ -175,11 +175,24 @@ before any filesystem access.
   endpoint, which requires an account token with a matching entitlement.
 - **Accounts and devices use bearer tokens stored as SHA-256 digests** and
   compared in constant time; tokens are returned once and never logged.
-- **Payment webhooks are HMAC-SHA256 authenticated** over the raw body with
-  constant-time comparison, require the exact order amount, and are idempotent.
-  Without a configured webhook secret commerce refuses to enable unless the
-  explicit development-only `allow_simulated_payments` flag is set (that flag
-  exposes `/orders/{id}/simulate-pay`; never use it on a public server).
+  Accounts also get a single-use recovery key (stored hashed) that rotates the
+  account token and recovery key.
+- **Paid downloads can require a bound device.** `max_devices_per_account`
+  (default 5) caps device bindings; each binding returns a device token once
+  (stored hashed) and `X-Sydia-Device-Token` must match a bound device of the
+  owning account when `require_device_for_download = true` (default). Devices
+  can be listed (metadata only) and revoked. This is revocable authorization,
+  not DRM: a downloaded `.deb` can still be copied by its recipient.
+- **Payment webhooks are authenticated and idempotent.** The generic adapter
+  uses HMAC-SHA256 over the raw body with constant-time comparison. Stripe
+  webhooks verify the timestamped `Stripe-Signature` (HMAC-SHA256 over
+  `"{t}.{raw_body}"`, 300 s tolerance, constant-time compare) and check amount
+  and currency. Without a configured webhook secret commerce refuses to enable
+  unless the explicit development-only `allow_simulated_payments` flag is set
+  (that flag exposes `/orders/{id}/simulate-pay`; never use it on a public
+  server). Stripe secret keys live in config/secret files and are never logged.
+  Stripe Checkout creation does not follow redirects and uses the order id as
+  `Idempotency-Key`; if session creation fails the pending order is discarded.
 - **Receipts are Ed25519-signed** (key in `<data_dir>/.sydia/commerce/receipt.key`,
   mode 0600, generated on first start). Private state files are written 0600
   under a 0700 directory via temp-file + rename.
