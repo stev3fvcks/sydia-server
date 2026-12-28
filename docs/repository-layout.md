@@ -16,6 +16,7 @@ Everything for one repository lives under `<data_dir>/<repo>/`:
 │   ├── metadata/
 │   │   └── <name>__<version>__<architecture>.json   # server-owned package record
 │   └── tmp/                                          # scratch space for atomic swaps
+├── sydia-archive-keyring.gpg       # public keyring, only when [signing] is configured
 └── dists/
     └── <suite>/
         ├── Release
@@ -39,6 +40,10 @@ Everything for one repository lives under `<data_dir>/<repo>/`:
 * `dists/` is **generated output**. Never edit it by hand; every publish,
   delete and rebuild replaces the whole tree atomically (staged in
   `.sydia/tmp/` and swapped in). `.sydia/` is never reachable over HTTP.
+* `sydia-archive-keyring.gpg` is the binary public key exported from `gpg`
+  when `[signing] key_id` is set. It is swapped in the same critical section as
+  `dists/`, removed again when signing is disabled, and served at
+  `/{repo}/sydia-archive-keyring.gpg`.
 * New packages are always stored in the repository's first configured
   component. Additional components can be configured and their index files are
   generated (empty unless metadata says otherwise).
@@ -56,6 +61,11 @@ For a repository named `main`:
 | `.../Packages.gz`, `.../Packages.xz` | same path with `.gz` / `.xz` |
 | `.../by-hash/SHA256/<hex>` | `GET /main/dists/stable/main/binary-iphoneos-arm64/by-hash/SHA256/<hex>` |
 | `pool/main/d/demo/demo_1.0-1_iphoneos-arm64.deb` | `GET /main/pool/main/d/demo/demo_1.0-1_iphoneos-arm64.deb` |
+| `sydia-archive-keyring.gpg` | `GET /main/sydia-archive-keyring.gpg` (only when signed) |
+
+When `[website] enabled = true` (off by default), `GET /` returns the
+repository website to clients sending `Accept: text/html` and a JSON index to
+everyone else; `/assets/website.css` is the only stylesheet it loads.
 
 Only those file shapes are served. There are no directory listings, and paths
 such as `/main/dists/stable/` or `/main/pool/` are rejected with JSON errors.
@@ -123,8 +133,20 @@ For anything public or long-lived, sign the indexes:
 1. Create a dedicated signing key on the server (or import an existing one):
 
    ```sh
-   gpg --quick-generate-key "Sydia Archive Signing Key" ed25519 sign 2y
-   gpg --list-secret-keys --keyid-format long
+   # GNUPGHOME must be accessible to the service user; see README "GPG signing".
+   runuser -u sydia -- env GNUPGHOME=/var/lib/sydia/gnupg \
+     gpg --batch --generate-key <<'EOF'
+   %no-protection
+   Key-Type: RSA
+   Key-Length: 4096
+   Key-Usage: sign
+   Name-Real: Sydia Repository Signing Key
+   Name-Email: repo@sydia.dev
+   Expire-Date: 0
+   %commit
+   EOF
+   runuser -u sydia -- env GNUPGHOME=/var/lib/sydia/gnupg \
+     gpg --with-colons --list-secret-keys | awk -F: '/^fpr:/{print $10; exit}'
    ```
 
 2. Put the key id (or full fingerprint) in the config and restart:
@@ -137,34 +159,33 @@ For anything public or long-lived, sign the indexes:
    Signing is performed by the system `gpg` binary with
    `--batch --yes --no-tty --pinentry-mode error --digest-algo SHA256`. There
    is no passphrase support: the key must be usable by gpg-agent without an
-   interactive prompt (for example an unprotected key or an agent with the
-   passphrase cached). If `gpg` is missing, the key is unusable or signing
-   fails for any reason, the publish/rebuild/delete request fails with
-   `500 signing_failed` and the previously published indexes stay untouched.
+   interactive prompt (an unprotected key, as generated above). If `gpg` is
+   missing, the key is unusable or signing fails for any reason, the
+   publish/rebuild/delete request fails with `500 signing_failed` and the
+   previously published indexes stay untouched.
 
-3. Export the public key and ship it to clients:
+3. The server exports the public keyring itself on every rebuild and serves it
+   at `/{repo}/sydia-archive-keyring.gpg`; the website prints the exact client
+   commands. On Debian-derived devices:
 
    ```sh
-   gpg --armor --export "$KEY_ID" > sydia-archive-key.asc
+   sudo install -d -m 755 /etc/apt/keyrings
+   curl -fsSL https://repo.example.com/main/sydia-archive-keyring.gpg \
+     | sudo tee /etc/apt/keyrings/sydia.gpg >/dev/null
+   sudo chmod 644 /etc/apt/keyrings/sydia.gpg
+
+   deb [arch=iphoneos-arm64 signed-by=/etc/apt/keyrings/sydia.gpg] https://repo.example.com/main stable main
    ```
-
-   On Debian-derived devices: copy it to `/etc/apt/trusted.gpg.d/sydia.gpg`
-   (or `gpg --dearmor < sydia-archive-key.asc > /etc/apt/trusted.gpg.d/sydia.gpg`).
-   Then the client can drop `[trusted=yes]`:
-
-   ```text
-   deb [arch=iphoneos-arm64] https://repo.example.com/main stable main
-   ```
-
-   Clients that support `signed-by` can use
-   `deb [arch=iphoneos-arm64 signed-by=/etc/apt/trusted.gpg.d/sydia.gpg] ...`.
 
 4. Trigger a rebuild (`POST /api/v1/repos/main/rebuild`) or publish a package.
-   `InRelease` (cleartext signature) and `Release.gpg` (armored detached
-   signature) appear next to `Release` and are served over HTTP.
+   `InRelease` (cleartext signature), `Release.gpg` (armored detached
+   signature) and `sydia-archive-keyring.gpg` are written together and served
+   over HTTP. Verify with `gpg --verify` in a clean `GNUPGHOME` that imported
+   the fetched keyring.
 
-Removing `[signing] key_id` and rebuilding deletes `InRelease` and
-`Release.gpg`: stale signatures never survive an unsigned rebuild.
+Removing `[signing] key_id` and rebuilding deletes `InRelease`, `Release.gpg`
+and `sydia-archive-keyring.gpg`: stale signatures and keys never survive an
+unsigned rebuild.
 
 > Clients using `[trusted=yes]` or a globally trusted keyring do not pin a
 > specific key. Pinning the key via `signed-by` (above) or an APT preferences

@@ -25,6 +25,14 @@ server component.
 - **One binary, small dependency set** — Rust + axum/tokio; no database, no
   external `dpkg-deb`, no runtime interpreter. The only optional external tool
   is `gpg`, and only when index signing is enabled.
+- **Signed repositories with a fetchable keyring.** When `[signing] key_id` is
+  set, every rebuild writes `InRelease`, `Release.gpg` and
+  `/{repo}/sydia-archive-keyring.gpg` atomically — verified end to end with a
+  real `gpg` in `tests/signing.rs`.
+- **Built-in repository website.** `[website] enabled = true` serves a dark,
+  server-rendered catalogue of repositories and packages at `/` to web
+  clients, with strict HTML escaping, a script-free CSP and a JSON index for
+  everyone else. The official instance lives at <https://repo.sydia.dev/>.
 - **Never HTML** — every response is JSON or a raw APT file. Error messages are
   static strings from a fixed catalogue, so user input is never reflected.
 - **Strict `.deb` validation** — a hand-written `ar` parser, member allowlist,
@@ -150,6 +158,7 @@ The config file is TOML. Unknown keys are rejected so typos fail at startup.
 | `admin_token_file` | unset | File containing the admin token (used when `SYDIA_ADMIN_TOKEN` is unset or empty). |
 | `[[repos]]` | *(at least one)* | One or more repository definitions (below). |
 | `[signing]` | unset | Optional index signing via `gpg` (below). |
+| `[website]` | disabled | Optional repository website at `/` for web clients (below). |
 
 Each `[[repos]]` entry:
 
@@ -166,6 +175,15 @@ Each `[[repos]]` entry:
 `[signing]` accepts a single optional `key_id` (the value passed to
 `gpg --local-user=<key_id>`; must not be empty and must not start with `-`). An
 empty `[signing]` table with `key_id` commented out means unsigned.
+
+`[website]` controls the optional repository website served at `/`:
+
+| Key | Default | Rules |
+| --- | --- | --- |
+| `enabled` | `false` | Off by default: `/` and `/assets/website.css` answer `404 not_found` (JSON) until enabled. |
+| `title` | `Sydia Repository` | Single-line text, 1–200 bytes, no control characters. Escaped in HTML. |
+| `description` | unset | Single-line text, 1–200 bytes, no control characters. Escaped in HTML. |
+| `base_url` | unset | Public origin used in copyable instructions, e.g. `https://repo.sydia.dev` (no trailing slash; must be `https://`, or `http://` on `localhost`/`127.0.0.1`/`[::1]`). |
 
 All list values are printed into generated index files, so control characters
 and line breaks are rejected at startup.
@@ -197,10 +215,13 @@ returns `400 invalid_path` — all as JSON.
 
 | Method | Path | Response |
 | --- | --- | --- |
-| `GET`, `HEAD` | `/healthz` | `200 {"status":"ok","name":"sydia-server","version":"0.1.0"}` |
+| `GET`, `HEAD` | `/healthz` | `200 {"status":"ok","name":"sydia-server","version":"0.2.0"}` |
+| `GET`, `HEAD` | `/` | Repository website (`text/html`) for `Accept: text/html` when `[website] enabled = true`; otherwise a small JSON index (or JSON 404 when disabled) |
+| `GET`, `HEAD` | `/assets/website.css` | `text/css; charset=utf-8` — the only website stylesheet (404 when website disabled) |
 | `GET`, `HEAD` | `/{repo}/dists/{suite}/InRelease` | `text/plain; charset=utf-8` (only when signed) |
 | `GET`, `HEAD` | `/{repo}/dists/{suite}/Release` | `text/plain; charset=utf-8` |
 | `GET`, `HEAD` | `/{repo}/dists/{suite}/Release.gpg` | `application/pgp-signature` (only when signed) |
+| `GET`, `HEAD` | `/{repo}/sydia-archive-keyring.gpg` | `application/pgp-keys` (binary public keyring, only when signed) |
 | `GET`, `HEAD` | `/{repo}/dists/{suite}/{component}/binary-{arch}/Packages` | `text/plain; charset=utf-8` |
 | `GET`, `HEAD` | `/{repo}/dists/{suite}/{component}/binary-{arch}/Packages.gz` | `application/gzip` |
 | `GET`, `HEAD` | `/{repo}/dists/{suite}/{component}/binary-{arch}/Packages.xz` | `application/x-xz` |
@@ -355,9 +376,43 @@ previously served indexes remain accurate.
 - **Signing:** when `[signing] key_id` is set, `Release` is signed with
   `gpg --batch --yes --no-tty --pinentry-mode error --digest-algo SHA256
   --local-user=<key_id> --clearsign` (→ `InRelease`) and with `--armor
-  --detach-sign` (→ `Release.gpg`). If `gpg` fails or is missing, the rebuild
-  fails and nothing is swapped into `dists/`. Without signing, `InRelease` and
-  `Release.gpg` are never present.
+  --detach-sign` (→ `Release.gpg`), and the binary public keyring is exported
+  with `gpg --batch --yes --no-tty --export <key_id>` to
+  `<repo>/sydia-archive-keyring.gpg` (served at
+  `/{repo}/sydia-archive-keyring.gpg`). If `gpg` fails or is missing, the
+  rebuild fails and nothing is swapped into `dists/`. Without signing,
+  `InRelease`, `Release.gpg` and the keyring are never present.
+
+## Repository website
+
+With `[website] enabled = true`, `GET /` serves a server-rendered catalogue of
+every configured repository and its packages to web clients:
+
+```toml
+[website]
+enabled = true
+title = "Sydia Repository"
+description = "Official Sydia repository"
+base_url = "https://repo.sydia.dev"
+```
+
+- **Content negotiation.** Only requests whose `Accept` header asks for
+  `text/html` receive HTML. Everything else (`curl`, API clients, `*/*`) gets a
+  small JSON index: `{"name":"sydia-server","version":…,"website":…,"signed":…,"repos":[…]}`.
+- **No HTML injection.** Every dynamic value — config title/description,
+  repository fields and package control fields (`Name`, `Description`,
+  `Maintainer`, `Depends`, `Section`, …) — goes through a strict escape
+  (`& < > " '` plus control characters). The page has no scripts, no forms, no
+  inline styles and no inline event handlers; it loads exactly one stylesheet,
+  `/assets/website.css`, from the same server. The response CSP is
+  `default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none';
+  form-action 'none'; frame-ancestors 'none'`.
+- **Signed instructions.** When `[signing]` is configured the page shows the
+  keyring download command and `deb [signed-by=/etc/apt/keyrings/sydia.gpg]`
+  lines and links `/{repo}/sydia-archive-keyring.gpg`; otherwise it shows
+  `deb [trusted=yes]` lines with a warning that the repository is unsigned.
+- **Read-only.** The website never accepts input, never exposes the management
+  API, never lists directories and never reveals `.sydia/` metadata.
 
 ## Reverse proxy and TLS
 
@@ -429,24 +484,79 @@ HTTP responses they do not generate themselves).
 key_id = "0123456789ABCDEF0123456789ABCDEF01234567"
 ```
 
+With signing configured, every publish, delete and rebuild produces:
+
+- `dists/<suite>/InRelease` — clearsigned `Release` (SHA-256 digest);
+- `dists/<suite>/Release.gpg` — ASCII-armored detached signature of `Release`;
+- `<repo>/sydia-archive-keyring.gpg` — the binary public keyring of `key_id`,
+  served at `/{repo}/sydia-archive-keyring.gpg` (and linked from the website).
+
+### Creating a signing key
+
+```sh
+# GNUPGHOME must be readable (and writable for gpg-agent sockets) by the
+# service user. With StateDirectory=sydia and ProtectHome=yes, use
+# /var/lib/sydia/gnupg and pass Environment=GNUPGHOME=/var/lib/sydia/gnupg.
+install -d -m 700 -o sydia -g sydia /var/lib/sydia/gnupg
+
+runuser -u sydia -- env GNUPGHOME=/var/lib/sydia/gnupg \
+  gpg --batch --generate-key <<'EOF'
+%no-protection
+Key-Type: RSA
+Key-Length: 4096
+Key-Usage: sign
+Name-Real: Sydia Repository Signing Key
+Name-Email: repo@sydia.dev
+Expire-Date: 0
+%commit
+EOF
+
+# Fingerprint -> key_id in sydia-server.toml
+runuser -u sydia -- env GNUPGHOME=/var/lib/sydia/gnupg gpg --with-colons --list-secret-keys | awk -F: '/^fpr:/{print $10; exit}'
+```
+
+`%no-protection` keeps the key usable unattended: `gpg` runs with `--batch --yes
+--no-tty --pinentry-mode error`, so a passphrase-protected key would fail closed
+instead of prompting. Keep the host and the private keyring protected
+accordingly, and back the key up.
+
+### Trusting the repository on clients
+
+```sh
+sudo install -d -m 755 /etc/apt/keyrings
+curl -fsSL https://repo.example.com/main/sydia-archive-keyring.gpg \
+  | sudo tee /etc/apt/keyrings/sydia.gpg >/dev/null
+sudo chmod 644 /etc/apt/keyrings/sydia.gpg
+echo "deb [signed-by=/etc/apt/keyrings/sydia.gpg] https://repo.example.com/main/ stable main" \
+  | sudo tee /etc/apt/sources.list.d/sydia.list
+sudo apt update
+```
+
+Verify manually with `gpg --show-keys /etc/apt/keyrings/sydia.gpg` and
+`gpg --verify InRelease` after importing the keyring into a clean
+`GNUPGHOME`. Sydia itself verifies the `Release` checksums over HTTPS; full
+OpenPGP verification inside the app is on its roadmap.
+
+### Operational rules
+
 - Uses the system `gpg` binary found on `PATH`; arguments are passed as an
   array, never through a shell.
-- No passphrase support: `gpg` runs with `--batch --yes --no-tty
-  --pinentry-mode error`, so the key must be usable without an interactive
-  prompt (unprotected key or passphrase cached in `gpg-agent`). If it is not,
-  signing fails instead of hanging or prompting.
 - `gpg` needs access to the keyring of the user running `sydia-server`
-  (`GNUPGHOME` / `~/.gnupg`). When running under systemd with
-  `ProtectHome=yes`, point `GNUPGHOME` at a readable directory or relax the
-  sandbox for that path.
-- Signing failure aborts the publish, delete or rebuild request with
-  `500 signing_failed`; previously published indexes remain untouched and
-  unsigned indexes are never published while signing is configured.
-- Removing signing configuration and rebuilding removes `InRelease` and
-  `Release.gpg`.
-- Client trust: until clients pin your key (`signed-by`,
-  `/etc/apt/trusted.gpg.d/`), they will need `[trusted=yes]`. See
-  [`docs/repository-layout.md`](docs/repository-layout.md#trustedyes-versus-signed-repositories).
+  (`GNUPGHOME`). When running under systemd with `ProtectHome=yes`, point
+  `GNUPGHOME` at a directory the service can read and write (the example unit
+  below uses `Environment=GNUPGHOME=/var/lib/sydia/gnupg`, which is already
+  inside `ReadWritePaths=/var/lib/sydia`).
+- Signing or keyring export failure aborts the publish, delete or rebuild
+  request with `500 signing_failed`; previously published indexes remain
+  untouched, and unsigned indexes are never published while signing is
+  configured.
+- Removing signing configuration and rebuilding removes `InRelease`,
+  `Release.gpg` and the keyring.
+- Tests: `tests/signing.rs` generates a throwaway key in a temporary
+  `GNUPGHOME`, signs a repository, verifies `InRelease`, `Release.gpg` and the
+  exported keyring with `gpg --verify`, checks that a tampered Release fails
+  verification, and exercises the website's signed mode (skipped only when
+  `gpg` is not installed).
 
 ## systemd unit example
 
@@ -465,6 +575,10 @@ Group=sydia
 ExecStart=/usr/local/bin/sydia-server --config /etc/sydia/sydia-server.toml
 Restart=on-failure
 RestartSec=2
+# GPG signing home (mode 700, owned by the service user); inside data_dir so
+# it stays writable under ProtectSystem=strict.
+Environment=GNUPGHOME=/var/lib/sydia/gnupg
+ReadWritePaths=/var/lib/sydia
 
 # Token: /etc/sydia/token owned root:sydia mode 0640, referenced by
 # admin_token_file in the config. Alternatively use an EnvironmentFile
@@ -493,11 +607,9 @@ WantedBy=multi-user.target
 
 `data_dir` in the config should be `/var/lib/sydia`, matching
 `StateDirectory=sydia`. The service binds an unprivileged port (8787), so no
-extra capabilities are needed. If you enable `[signing]`, also grant the
-service read access to its GnuPG home (for example
-`Environment=GNUPGHOME=/var/lib/sydia/.gnupg` with
-`ReadWritePaths=/var/lib/sydia/.gnupg`, or place the keyring under
-`/var/lib/sydia`).
+extra capabilities are needed. The unit points `GNUPGHOME` at
+`/var/lib/sydia/gnupg` (mode 700, owned by the service user) so signing works
+inside the hardened sandbox.
 
 ## Docker usage
 

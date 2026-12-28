@@ -9,7 +9,7 @@ use crate::config::{RepoConfig, SigningConfig};
 use crate::deb822;
 use crate::hashes::{compute_hashes, FileHashes};
 use crate::model::PackageMeta;
-use crate::sign::{sign_release, SignError};
+use crate::sign::{export_public_key, sign_release, SignError};
 use crate::version;
 use chrono::{DateTime, Utc};
 use flate2::GzBuilder;
@@ -21,6 +21,10 @@ use std::path::Path;
 
 const GZIP_LEVEL: u32 = 6;
 const XZ_LEVEL: u32 = 6;
+
+/// Public keyring written to the repository root when signing is configured.
+/// Served at `/{repo}/sydia-archive-keyring.gpg`.
+pub const KEYRING_FILE_NAME: &str = "sydia-archive-keyring.gpg";
 
 /// Control fields that uploaders may send but the server always computes
 /// itself. They are stripped from the stored fields before the server's own
@@ -233,6 +237,15 @@ pub fn generate_indexes(
         }
 
         all_indexes.extend(suite_indexes);
+    }
+
+    // Export the archive keyring once per repository so clients can fetch it
+    // from `/{repo}/sydia-archive-keyring.gpg`. Failing to export the public
+    // key is a signing failure: the caller discards the staging directory.
+    if let Some(signing) = signing {
+        let keyring = export_public_key(&signing.key_id).map_err(IndexError::Sign)?;
+        fs::write(out_root.join(KEYRING_FILE_NAME), &keyring).map_err(IndexError::Io)?;
+        all_indexes.push(KEYRING_FILE_NAME.to_string());
     }
 
     all_indexes.sort();

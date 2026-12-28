@@ -11,9 +11,12 @@ pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_UPLOAD_BYTES_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
 /// Maximum config file size we are willing to read.
 pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+/// Default title of the optional repository website at `/`.
+pub const DEFAULT_WEBSITE_TITLE: &str = "Sydia Repository";
 
 const MAX_RELEASE_TEXT_LEN: usize = 200;
 const MAX_LIST_ITEMS: usize = 64;
+const MAX_WEBSITE_URL_LEN: usize = 200;
 
 /// Configuration validation error. Messages never contain secrets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +98,30 @@ pub struct SigningConfig {
     pub key_id: String,
 }
 
+/// Configuration of the optional repository website served at `/` to web
+/// clients (`Accept: text/html`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WebsiteConfig {
+    /// Off by default: without this, `/` answers with a JSON 404.
+    pub enabled: bool,
+    pub title: String,
+    pub description: Option<String>,
+    /// Public origin used in copyable instructions, e.g. `https://repo.sydia.dev`
+    /// (no trailing slash). Must be `https://`, or `http://` on a loopback host.
+    pub base_url: Option<String>,
+}
+
+impl Default for WebsiteConfig {
+    fn default() -> Self {
+        WebsiteConfig {
+            enabled: false,
+            title: DEFAULT_WEBSITE_TITLE.to_string(),
+            description: None,
+            base_url: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Config {
     pub listen: String,
@@ -103,6 +130,7 @@ pub struct Config {
     pub admin_token_file: Option<PathBuf>,
     pub repos: Vec<RepoConfig>,
     pub signing: Option<SigningConfig>,
+    pub website: WebsiteConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,6 +147,21 @@ struct ConfigFile {
     repos: Vec<RepoConfigFile>,
     #[serde(default)]
     signing: Option<SigningConfigFile>,
+    #[serde(default)]
+    website: Option<WebsiteConfigFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebsiteConfigFile {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,6 +251,16 @@ impl Config {
             }) => Some(SigningConfig { key_id }),
             Some(SigningConfigFile { key_id: None }) | None => None,
         };
+        // Omitting `[website]` keeps the website disabled.
+        let website = match file.website {
+            Some(w) => WebsiteConfig {
+                enabled: w.enabled,
+                title: w.title.unwrap_or_else(|| DEFAULT_WEBSITE_TITLE.to_string()),
+                description: w.description,
+                base_url: w.base_url.map(|u| u.trim_end_matches('/').to_string()),
+            },
+            None => WebsiteConfig::default(),
+        };
         let config = Config {
             listen: file.listen,
             data_dir: file.data_dir,
@@ -215,6 +268,7 @@ impl Config {
             admin_token_file: file.admin_token_file,
             repos,
             signing,
+            website,
         };
         config.validate()?;
         Ok(config)
@@ -288,8 +342,73 @@ impl Config {
             }
         }
 
+        validate_website(&self.website)?;
+
         Ok(())
     }
+}
+
+/// Validate the optional website configuration. All text ends up in HTML and
+/// is escaped at render time; validation additionally rejects control
+/// characters, over-long strings and non-HTTPS base URLs.
+fn validate_website(website: &WebsiteConfig) -> Result<(), ConfigError> {
+    validate_release_text("website.title", &website.title)?;
+    if let Some(description) = &website.description {
+        validate_release_text("website.description", description)?;
+    }
+    if let Some(base_url) = &website.base_url {
+        validate_website_base_url(base_url)?;
+    }
+    Ok(())
+}
+
+fn validate_website_base_url(base_url: &str) -> Result<(), ConfigError> {
+    if base_url.is_empty() {
+        return Err(err("website.base_url must not be empty"));
+    }
+    if base_url.len() > MAX_WEBSITE_URL_LEN {
+        return Err(err(format!(
+            "website.base_url must be at most {MAX_WEBSITE_URL_LEN} bytes"
+        )));
+    }
+    if base_url.ends_with('/') {
+        return Err(err("website.base_url must not end with '/'"));
+    }
+    if base_url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(err(
+            "website.base_url must not contain whitespace or control characters",
+        ));
+    }
+    let (rest, allow_http) = if let Some(rest) = base_url.strip_prefix("https://") {
+        (rest, false)
+    } else if let Some(rest) = base_url.strip_prefix("http://") {
+        (rest, true)
+    } else {
+        return Err(err(
+            "website.base_url must start with https:// (or http:// on loopback)",
+        ));
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(err("website.base_url must have a host and no userinfo"));
+    }
+    if allow_http {
+        let host = authority
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let loopback = host == "localhost" || host == "127.0.0.1" || host == "[::1]";
+        if !loopback {
+            return Err(err(
+                "website.base_url may use http:// only for localhost, 127.0.0.1 or [::1]",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_repo(repo: &RepoConfig) -> Result<(), ConfigError> {
@@ -549,5 +668,78 @@ data_dir = "/tmp/data"
 
         let toml = format!("{}\n[signing]\nkey_id = \"\"\n", base_toml());
         assert!(Config::from_toml_str(&toml).is_err());
+    }
+
+    #[test]
+    fn website_is_disabled_by_default() {
+        let cfg = Config::from_toml_str(&base_toml()).unwrap();
+        assert!(!cfg.website.enabled);
+        assert_eq!(cfg.website.title, DEFAULT_WEBSITE_TITLE);
+        assert!(cfg.website.description.is_none());
+        assert!(cfg.website.base_url.is_none());
+        // An empty [website] table keeps it disabled too.
+        let toml = format!("{}\n[website]\n", base_toml());
+        let cfg = Config::from_toml_str(&toml).unwrap();
+        assert!(!cfg.website.enabled);
+    }
+
+    #[test]
+    fn parses_website_configuration() {
+        let toml = format!(
+            "{}\n[website]\nenabled = true\ntitle = \"Sydia Repository\"\ndescription = \"Official Sydia repository\"\nbase_url = \"https://repo.sydia.dev/\"\n",
+            base_toml()
+        );
+        let cfg = Config::from_toml_str(&toml).unwrap();
+        assert!(cfg.website.enabled);
+        assert_eq!(cfg.website.title, "Sydia Repository");
+        assert_eq!(
+            cfg.website.description.as_deref(),
+            Some("Official Sydia repository")
+        );
+        // Trailing slashes are normalized away so URLs compose cleanly.
+        assert_eq!(
+            cfg.website.base_url.as_deref(),
+            Some("https://repo.sydia.dev")
+        );
+
+        // Loopback http is allowed for local development.
+        let toml = format!(
+            "{}\n[website]\nenabled = true\nbase_url = \"http://127.0.0.1:8787\"\n",
+            base_toml()
+        );
+        assert!(Config::from_toml_str(&toml).is_ok());
+        let toml = format!(
+            "{}\n[website]\nenabled = true\nbase_url = \"http://localhost:8787\"\n",
+            base_toml()
+        );
+        assert!(Config::from_toml_str(&toml).is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_website_configuration() {
+        let with =
+            |extra: &str| Config::from_toml_str(&format!("{}\n[website]\n{extra}\n", base_toml()));
+        // Remote plain http, bad schemes, userinfo, whitespace and control characters.
+        for bad in [
+            "enabled = true\nbase_url = \"http://repo.sydia.dev\"",
+            "enabled = true\nbase_url = \"ftp://repo.sydia.dev\"",
+            "enabled = true\nbase_url = \"https://user:pass@repo.sydia.dev\"",
+            "enabled = true\nbase_url = \"https://\"",
+            "enabled = true\nbase_url = \"https://repo.sydia.dev/ \"",
+            "enabled = true\nbase_url = \"\"",
+            "enabled = true\ntitle = \"\"",
+            "enabled = true\ntitle = \"line\\nbreak\"",
+            "enabled = true\ndescription = \"tab\\there\"",
+            "enabled = true\nunknown_key = \"x\"",
+        ] {
+            assert!(with(bad).is_err(), "expected rejection for: {bad}");
+        }
+        let long = "x".repeat(201);
+        let bad = format!("enabled = true\ntitle = \"{long}\"");
+        assert!(with(&bad).is_err());
+        let bad = format!("enabled = true\nbase_url = \"https://example.test/{long}\"");
+        assert!(with(&bad).is_err());
+        // Even when disabled, invalid fields are rejected.
+        assert!(with("enabled = false\nbase_url = \"http://example.test\"").is_err());
     }
 }

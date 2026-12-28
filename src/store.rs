@@ -529,22 +529,44 @@ impl RepoRuntime {
                 return Err(RebuildError::Io(io_err("swap index directory", e)));
             }
         }
-        match fs::rename(&staged_dists, &dists) {
-            Ok(()) => {
-                if had_old {
-                    let _ = fs::remove_dir_all(&backup);
-                }
-                let _ = fs::remove_dir_all(&staging);
-                Ok(indexes)
+        if let Err(e) = fs::rename(&staged_dists, &dists) {
+            if had_old {
+                let _ = fs::rename(&backup, &dists);
             }
-            Err(e) => {
-                if had_old {
-                    let _ = fs::rename(&backup, &dists);
-                }
-                let _ = fs::remove_dir_all(&staging);
-                Err(RebuildError::Io(io_err("swap index directory", e)))
-            }
+            let _ = fs::remove_dir_all(&staging);
+            return Err(RebuildError::Io(io_err("swap index directory", e)));
         }
+
+        // The public keyring is generated alongside the indexes when signing
+        // is configured; otherwise any stale keyring is removed. A failure
+        // here rolls the dists swap back so indexes and keyring never disagree.
+        let keyring_path = self.root.join(crate::index::KEYRING_FILE_NAME);
+        let staged_keyring = staging.join(crate::index::KEYRING_FILE_NAME);
+        let keyring_result = match fs::rename(&staged_keyring, &keyring_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match fs::remove_file(&keyring_path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = keyring_result {
+            let _ = fs::remove_dir_all(&dists);
+            if had_old {
+                let _ = fs::rename(&backup, &dists);
+            }
+            let _ = fs::remove_dir_all(&staging);
+            return Err(RebuildError::Io(io_err("swap public keyring", e)));
+        }
+
+        if had_old {
+            let _ = fs::remove_dir_all(&backup);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        Ok(indexes)
     }
 
     /// Rebuild this repository if none of its suites has a `Release` file yet
@@ -627,7 +649,7 @@ fn write_file_synced(path: &Path, data: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::RepoConfig;
+    use crate::config::{RepoConfig, WebsiteConfig};
     use crate::deb822::ControlField;
     use crate::model::pool_rel_path;
 
@@ -647,6 +669,7 @@ mod tests {
                 architectures: vec!["iphoneos-arm64".into(), "iphoneos-arm".into()],
             }],
             signing,
+            website: WebsiteConfig::default(),
         }
     }
 

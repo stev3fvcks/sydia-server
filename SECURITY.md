@@ -29,11 +29,20 @@ untrusted-in-part input: anyone on the internet can read public APT files,
 while only holders of the admin token may upload, delete or rebuild. The
 uploaded `.deb` itself is treated as hostile.
 
-### No HTML, no reflection
+### No HTML injection, no reflection
 
-- The server **never** returns HTML or `text/html`. Public content is raw APT
-  files or JSON; every management response and every error is JSON
-  (`{"error":{"code":"...","message":"..."}}`).
+- API and APT endpoints return only JSON or raw APT files — never HTML. The
+  **optional repository website** (`[website] enabled = true`, **off by
+  default**) is the single endpoint that returns `text/html`, and only to
+  clients that send `Accept: text/html`; every other client gets a small JSON
+  index at `/`. While disabled, `/` and `/assets/website.css` answer JSON 404.
+- Website rendering escapes every dynamic value (`& < > " '` and control
+  characters) that comes from configuration, repository metadata or package
+  control fields (`Name`, `Description`, `Maintainer`, `Section`, `Depends`).
+  The page contains no scripts, no forms, no inline styles and no inline event
+  handlers, and loads only the same-origin `/assets/website.css`. Regression
+  tests upload a package whose control fields are full of tags, quotes and
+  event handlers and assert that no raw markup reaches the page.
 - Error messages come from a fixed catalogue of static strings. Package names,
   versions, paths, headers, gpg stderr and parser diagnostics are never echoed
   in HTTP responses, so injected markup in an upload or URL cannot be reflected.
@@ -41,11 +50,13 @@ uploaded `.deb` itself is treated as hostile.
   percent-decoding, query strings, body limits) are handled explicitly and
   converted to JSON errors.
 - Every response carries `x-content-type-options: nosniff`,
-  `x-frame-options: DENY`,
-  `content-security-policy: default-src 'none'; frame-ancestors 'none'`,
-  `referrer-policy: no-referrer` and
-  `cross-origin-resource-policy: cross-origin`. API and error responses use
-  `cache-control: no-store`; APT files use `no-cache`.
+  `x-frame-options: DENY`, `content-security-policy`, `referrer-policy:
+  no-referrer` and `cross-origin-resource-policy: cross-origin`. API and error
+  responses use `cache-control: no-store`; APT files use `no-cache`; the
+  stylesheet may be cached for an hour. The default CSP is
+  `default-src 'none'; frame-ancestors 'none'`; the website HTML uses
+  `default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none';
+  form-action 'none'; frame-ancestors 'none'` (no `unsafe-inline`, no scripts).
 - Request logs contain the method, sanitized path (no query string), status and
   duration. Request bodies, query strings and headers (including
   `Authorization`) are never logged.
@@ -120,8 +131,10 @@ uploaded `.deb` itself is treated as hostile.
   load or upload time; control files containing NUL or other control
   characters are rejected.
 - Mutations (publish, delete, rebuild) are serialized per repository. Each
-  rebuild renders the complete `dists/` tree into `.sydia/tmp/`, runs `gpg`
-  there if signing is configured, and only then swaps it into place.
+  rebuild renders the complete `dists/` tree and, when signing is configured,
+  the exported public keyring into `.sydia/tmp/`, runs `gpg` there, and only
+  then swaps both into place. If the keyring cannot be moved, the `dists/`
+  swap is rolled back so indexes and key can never disagree.
 - Signing uses the system `gpg` with an argument array (never a shell),
   `--local-user=<key_id>`, `--batch --yes --no-tty --pinentry-mode error` and
   `--digest-algo SHA256`. If `gpg` is missing, the key is locked/unusable or
@@ -129,8 +142,13 @@ uploaded `.deb` itself is treated as hostile.
   output is never published while signing is configured, and the previous
   indexes remain in place. `key_id` values starting with `-` are rejected and
   the key is passed as a single `--local-user=` argument.
-- When signing is not configured, no `InRelease`/`Release.gpg` is generated and
-  stale ones are removed by the next rebuild.
+- When signing is enabled the public keyring for `key_id` is exported with
+  `gpg --batch --yes --no-tty --export <key_id>` and stored as
+  `<repo>/sydia-archive-keyring.gpg`, served at
+  `/{repo}/sydia-archive-keyring.gpg` as `application/pgp-keys` so clients can
+  pin it. Export failure is a signing failure (fail closed).
+- When signing is not configured, no `InRelease`/`Release.gpg`/keyring is
+  generated and stale ones are removed by the next rebuild.
 - A failed publish or delete rolls back the stored archive and metadata (or
   restores the removed files) so disk state keeps matching the served indexes.
 
@@ -153,10 +171,13 @@ uploaded `.deb` itself is treated as hostile.
 - **In-memory upload buffering:** each upload is buffered up to
   `max_upload_bytes`. Many concurrent large uploads can exhaust memory; a
   modest limit and proxy-level limits are recommended.
-- **No key pinning for clients:** the server produces `InRelease` /
-  `Release.gpg` when signing is configured, but clients only verify what they
-  trust. Until a client pins the signing key (`signed-by` or a dedicated
-  keyring), it needs `[trusted=yes]`, which disables APT's signature checks.
+- **Key pinning is up to clients:** when signing is configured the server
+  serves `InRelease`, `Release.gpg` and the public keyring at
+  `/{repo}/sydia-archive-keyring.gpg` (the website prints the `curl` +
+  `signed-by` commands). Clients that do not pin the key with `signed-by` or a
+  dedicated keyring still need `[trusted=yes]`, which disables APT's signature
+  checks. Sydia 0.2 verifies Release checksums over HTTPS and does not yet
+  verify OpenPGP signatures in-app.
 - **GPG passphrases are unsupported:** the signing key must work without an
   interactive prompt. `gpg` inherits the service environment and uses the
   service user's keyring; protect that keyring like any other signing key.

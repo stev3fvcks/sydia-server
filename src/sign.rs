@@ -109,6 +109,28 @@ pub fn sign_release(release: &[u8], key_id: &str) -> Result<SignedRelease, SignE
     })
 }
 
+/// Export the binary public keyring for `key_id` so clients can fetch it from
+/// the repository (`sydia-archive-keyring.gpg`) and verify `InRelease` /
+/// `Release.gpg`.
+///
+/// The key id is passed as a separate positional argument after `--export`;
+/// configuration validation already guarantees it is non-empty, short, free of
+/// control characters and does not start with `-`.
+pub fn export_public_key(key_id: &str) -> Result<Vec<u8>, SignError> {
+    let args = ["--batch", "--yes", "--no-tty", "--export", key_id];
+    let key = run_gpg(&args, &[])?;
+    if key.is_empty() {
+        return Err(SignError::InvalidOutput("public key export"));
+    }
+    // A binary OpenPGP keyring starts with an old-format public-key packet
+    // (tag 6: 0x99/0x98) or a new-format packet header with tag 6.
+    let looks_like_key = matches!(key.first(), Some(0x99) | Some(0x98)) || (key[0] & 0xc0) == 0xc0;
+    if !looks_like_key {
+        return Err(SignError::InvalidOutput("public key export"));
+    }
+    Ok(key)
+}
+
 /// Run `gpg` with piped stdin/stdout/stderr. Stdin is fed and both output
 /// streams are drained concurrently on scoped threads so large inputs or
 /// verbose diagnostics cannot deadlock the pipe buffers.

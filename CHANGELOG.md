@@ -6,6 +6,44 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
+### Added
+
+- **Repository website at `/`** (opt-in via `[website] enabled = true`):
+  server-rendered HTML catalogue of repositories, packages, source lines and
+  keyring links for clients sending `Accept: text/html`; a JSON index for all
+  other clients. Every value is HTML-escaped, the page has no scripts, forms or
+  inline styles, and it is served with its own strict CSP
+  (`style-src 'self'`). Disabled by default (JSON 404).
+- `[website]` configuration: `enabled`, `title`, `description`, `base_url`
+  (validated: single-line text, no control characters, HTTPS or loopback HTTP).
+- **Public archive keyring**: when `[signing]` is configured, the binary public
+  key for `key_id` is exported with `gpg` and written atomically alongside the
+  indexes as `<repo>/sydia-archive-keyring.gpg`, served at
+  `/{repo}/sydia-archive-keyring.gpg` (`application/pgp-keys`).
+- Signed-mode instructions on the website (`curl` keyring command and
+  `deb [signed-by=…]` lines) and keyring links; unsigned mode continues to show
+  `trusted=yes` with an explicit warning.
+- Integration tests: `tests/signing.rs` (real `gpg`: key generation, signing,
+  keyring export, `gpg --verify` of `InRelease` and `Release.gpg`, tamper
+  detection, signed website, signed delete/rebuild) and `tests/website.rs`
+  (content negotiation, CSP/security headers, hostile control-field escaping,
+  keyring 404 when unsigned).
+- README: repository website section and a complete GPG signing runbook
+  (key generation with `%no-protection`, `GNUPGHOME` under the systemd
+  sandbox, client `signed-by` setup, verification).
+
+### Changed
+
+- Security-header middleware now preserves a handler-provided CSP (used by the
+  website HTML) instead of overwriting it; all other endpoints keep the strict
+  default CSP.
+- `Release`/index swap in the store now swaps the public keyring in the same
+  critical section and rolls back `dists/` if the keyring cannot be moved.
+- Example configuration documents `[signing]` and `[website]`.
+- Crate version 0.2.0.
+
 ## [0.1.0] - 2026-12-29
 
 First public release.

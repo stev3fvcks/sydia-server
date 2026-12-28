@@ -12,7 +12,7 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use std::io::Write;
 use std::path::Path;
-use sydia_server::config::{Config, RepoConfig};
+use sydia_server::config::{Config, RepoConfig, WebsiteConfig};
 use sydia_server::server::build_router;
 use sydia_server::state::AppState;
 use tower::ServiceExt;
@@ -215,6 +215,7 @@ pub fn test_config(dir: &Path, max_upload_bytes: u64) -> Config {
             architectures: vec!["iphoneos-arm64".into(), "iphoneos-arm".into()],
         }],
         signing: None,
+        website: WebsiteConfig::default(),
     }
 }
 

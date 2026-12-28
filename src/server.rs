@@ -6,6 +6,7 @@ use crate::apt;
 use crate::error::ApiError;
 use crate::security::{sanitize_for_log, SECURITY_HEADERS};
 use crate::state::AppState;
+use crate::website;
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderName};
 use axum::http::HeaderValue;
@@ -17,10 +18,12 @@ use std::time::Instant;
 
 /// Build the complete application router.
 ///
-/// Public routes: `GET /healthz`, `GET|HEAD /{repo}/{*path}`.
-/// Management routes: everything under `/api/v1`, each wrapped by the bearer
-/// token middleware. Unknown paths yield JSON 404; wrong methods yield JSON
-/// 405; every response receives the static security headers.
+/// Public routes: `GET /` (repository website for web clients when enabled,
+/// JSON index otherwise), `GET /assets/website.css`, `GET /healthz`,
+/// `GET|HEAD /{repo}/{*path}`. Management routes: everything under `/api/v1`,
+/// each wrapped by the bearer token middleware. Unknown paths yield JSON 404;
+/// wrong methods yield JSON 405; every response receives the static security
+/// headers.
 pub fn build_router(state: AppState) -> Router {
     let api_router = Router::new()
         .route("/repos", get(api::list_repos))
@@ -41,6 +44,8 @@ pub fn build_router(state: AppState) -> Router {
         .method_not_allowed_fallback(apt::method_not_allowed);
 
     Router::new()
+        .route("/", get(website::root))
+        .route("/assets/website.css", get(website::stylesheet))
         .route("/healthz", get(apt::healthz))
         .route("/{repo}/{*path}", get(apt::serve_apt))
         .nest("/api/v1", api_router)
@@ -85,6 +90,13 @@ async fn require_auth(State(state): State<AppState>, request: Request, next: Nex
 async fn security_headers(mut response: Response) -> Response {
     let headers = response.headers_mut();
     for (name, value) in SECURITY_HEADERS {
+        // The website HTML sets its own, equally strict CSP (it needs the
+        // local stylesheet); every other response gets the default policy.
+        if *name == "content-security-policy"
+            && headers.contains_key(header::CONTENT_SECURITY_POLICY)
+        {
+            continue;
+        }
         headers.insert(
             HeaderName::from_static(name),
             HeaderValue::from_static(value),

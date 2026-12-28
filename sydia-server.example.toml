@@ -17,5 +17,18 @@ suites = ["stable"]
 components = ["main"]
 architectures = ["iphoneos-arm64", "iphoneos-arm"]
 
+# Optional GPG signing of Release indexes (InRelease + Release.gpg) and export
+# of the public keyring at /{repo}/sydia-archive-keyring.gpg. Uses the system
+# `gpg` binary and GNUPGHOME (the systemd unit below sets it for the service).
 [signing]
-# optional: key_id = "KEYID"  (uses the system `gpg` binary; no passphrase support, expects an unlocked agent)
+# key_id = "0123456789ABCDEF0123456789ABCDEF01234567"
+
+# Optional repository website served at `/` to web clients (Accept: text/html).
+# Disabled by default; `/` answers with a JSON 404 until `enabled = true`.
+# The page is server-rendered with every value HTML-escaped, has no scripts and
+# loads only /assets/website.css. Non-HTML clients always get a JSON index.
+[website]
+enabled = false
+title = "Sydia Repository"
+# description = "Official Sydia repository"
+# base_url = "https://repo.example.com"   # public origin used in copyable instructions

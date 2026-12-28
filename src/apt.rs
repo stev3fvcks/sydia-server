@@ -23,6 +23,7 @@ const DEB_TYPE: &str = "application/vnd.debian.binary-package";
 const GZIP_TYPE: &str = "application/gzip";
 const XZ_TYPE: &str = "application/x-xz";
 const PGP_SIGNATURE_TYPE: &str = "application/pgp-signature";
+const PGP_KEYS_TYPE: &str = "application/pgp-keys";
 const OCTET_STREAM: &str = "application/octet-stream";
 
 /// `GET /healthz`
@@ -42,6 +43,10 @@ fn resolve_apt_path(cfg: &RepoConfig, segments: &[&str]) -> Option<(String, &'st
     let comp_ok = |comp: &str| cfg.components.iter().any(|c| c == comp);
 
     match segments {
+        // Public archive keyring, generated when signing is configured.
+        [crate::index::KEYRING_FILE_NAME] => {
+            Some((crate::index::KEYRING_FILE_NAME.to_string(), PGP_KEYS_TYPE))
+        }
         ["dists", suite, file] if suite_ok(suite) => {
             let content_type = match *file {
                 "InRelease" | "Release" => TEXT_PLAIN,
@@ -198,6 +203,10 @@ mod tests {
         assert_eq!(
             resolve_apt_path(&c, &["dists", "stable", "Release.gpg"]),
             Some(("dists/stable/Release.gpg".into(), PGP_SIGNATURE_TYPE))
+        );
+        assert_eq!(
+            resolve_apt_path(&c, &["sydia-archive-keyring.gpg"]),
+            Some(("sydia-archive-keyring.gpg".into(), PGP_KEYS_TYPE))
         );
         assert_eq!(
             resolve_apt_path(
