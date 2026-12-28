@@ -108,7 +108,11 @@ async fn website_serves_html_to_browsers_and_json_to_everyone_else() {
     let html = res.text();
     assert!(html.starts_with("<!doctype html>"));
     assert!(html.contains("<title>Sydia Repository · repository</title>"));
-    assert!(html.contains(r#"<link rel="stylesheet" href="/assets/website.css">"#));
+    let expected_css = format!(
+        r#"<link rel="stylesheet" href="/assets/website.css?v={}">"#,
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(html.contains(&expected_css));
     assert!(html.contains("Official Sydia repository"));
     assert!(!html.contains("pill-ok"));
     assert!(html.contains("pill-warn"));

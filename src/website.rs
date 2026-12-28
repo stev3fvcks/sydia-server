@@ -41,6 +41,12 @@ pub const WEBSITE_CSP: &str =
 /// Path of the website stylesheet.
 pub const STYLESHEET_PATH: &str = "/assets/website.css";
 
+/// Versioned stylesheet URL. The query string busts HTTP caches (browsers and
+/// edges) whenever the server version changes; the route matches on the path.
+pub fn stylesheet_href() -> String {
+    format!("{STYLESHEET_PATH}?v={}", env!("CARGO_PKG_VERSION"))
+}
+
 /// HTML-escape untrusted text for use in element content or quoted attribute
 /// values. `&`, `<`, `>`, `"` and `'` are encoded; control characters other
 /// than newline and tab are replaced with U+FFFD.
@@ -357,9 +363,9 @@ fn render_repo(
     let _ = write!(
         out,
         r#"<article class="repo" id="repo-{}">
-<div class="repo-head"><div><p class="kicker">{} repository</p><h2>{}</h2><p class="repo-desc">{}</p></div>"#,
+<div class="repo-head"><div><p class="kicker">Repository · {}</p><h2>{}</h2><p class="repo-desc">{}</p></div>"#,
         name,
-        html_escape(&repo.origin),
+        name,
         html_escape(&repo.label),
         html_escape(&repo.description),
     );
@@ -492,7 +498,7 @@ pub fn render_page(
         out,
         "<title>{} · repository</title>\n<link rel=\"stylesheet\" href=\"{}\">\n</head>\n<body>\n",
         html_escape(&website.title),
-        STYLESHEET_PATH
+        stylesheet_href()
     );
     out.push_str("<header class=\"hero\"><div class=\"wrap hero-inner\"><span class=\"brand-mark\" aria-hidden=\"true\">S</span><div class=\"hero-text\">");
     let _ = write!(
